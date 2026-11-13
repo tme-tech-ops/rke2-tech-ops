@@ -27,25 +27,39 @@ Each version runs a fixed release of
 
 | Blueprint | Installer |
 |---|---|
+| 1.2.2.0 | [`v1.4.0`](https://github.com/Chubtoad5/rke2-installer/releases/tag/v1.4.0), checked against the release's `SHA256SUMS` |
 | 1.2.1.0 | [`v1.3.1`](https://github.com/Chubtoad5/rke2-installer/releases/tag/v1.3.1), checked against the release's `SHA256SUMS` |
 | 1.2.0.0 | commit `0e066ba`, since tagged [`v1.0.0`](https://github.com/Chubtoad5/rke2-installer/releases/tag/v1.0.0) |
 
 In airgapped mode the installer comes from the offline package instead, so it is the
-release that built the package. Save the package with installer `v1.3.1` and the
+release that built the package. Save the package with installer `v1.4.0` and the
 CNI the deployment uses; the package is downloaded and extracted again on every
 install.
 
-What to know about installer `v1.3.1`:
+What to know about installer `v1.4.0`:
 
 - A server with the ingress controller (**Install Ingress**) needs `iptables`
   on the VM, or the installer stops before it installs anything. Ubuntu cloud
   images have it; minimal images may not.
 - With CNI `none` the install completes, but the nodes stay `NotReady` until you
   install a CNI. `rke2_node_status` then reports `NotReady`.
-- The registry password can't contain a double quote, a backslash, a space or
-  tab, `*`, `?` or `[`. The installer writes it into `registries.yaml` unescaped
-  and passes it to its image push unquoted, so they would change it. An install
-  with such a password stops before the installer runs, and says why.
+- The registry password reaches `registries.yaml` and the image push whole,
+  whatever printable characters it holds, except a single quote (below). A
+  control character, such as a newline, stops the install before the installer
+  runs. With an installer older than `v1.3.2` on the VM (an older airgapped
+  package), the install also stops for a double quote, a backslash, a space or
+  tab, `*`, `?` or `[`, which that installer would change.
+- The image push (`install push`, `push`, Push Images) goes through
+  images-pull-push `v1.2.0`: a registry username can't contain a colon or start
+  or end with a space, and a registry password that starts or ends with a space
+  needs Docker 29.3 or later on the VM.
+- Velero's S3 keys can't be wrapped in double quotes, be a lone double quote, or
+  hold a backslash before a double quote or `n`: Velero's credentials file would
+  read them changed, so the installer refuses them, and so does the form.
+- `uninstall` passes a custom RKE2 data path to Rancher's uninstaller itself.
+  `stop` also passes it, for VMs that still run an older installer, and writes
+  the three data paths with single slashes and no slash at the end, so
+  `/opt//rke2/` uninstalls like `/opt/rke2`.
 
 The values in the registry and offline secrets reach the VMs single-quoted, so
 they can't contain a single quote (`'`). Text inputs are validated in the form;
@@ -161,7 +175,7 @@ These inputs appear in the **Advanced Deployment Configuration** group.
 | Enable CIS Hardening | `enable_cis` | boolean | `false` | Enable CIS Kubernetes hardening profile |
 | Utility VM Blueprint Name | `utility_blueprint_id` | string | `edge-cloudinit-utility-vm` | Name of the uploaded edge-cloudinit utility VM blueprint |
 | Utility VM Blueprint Revision | `utility_blueprint_revision` | string | `1.2.0.0` | Revision of the utility blueprint the VMs are created from; upload the utility with exactly this revision |
-| Script URL | `script_url` | string | *(installer `v1.3.1`)* | URL of the `rke2_installer.sh` script; the default is the installer release this version was tested with, checked against its `SHA256SUMS` |
+| Script URL | `script_url` | string | *(installer `v1.4.0`)* | URL of the `rke2_installer.sh` script; the default is the installer release this version was tested with, checked against its `SHA256SUMS` |
 | Log Output to hide | `hide_log_output` | list | `["stdout"]` | Log output to suppress: `stdout`, `stderr`, or `both` |
 | Debug Logging | `debug` | integer | `1` | 1 shows the installer's full output; 0 shows only the output of a failed step |
 | Service Account Namespace | `sa_namespace` | string | `kube-system` | Namespace for the DAP service account and bearer token |
@@ -312,10 +326,11 @@ and scaling are planned).
   scaling a node away) removes RKE2, with the cluster's data paths. A Heal runs
   an install node only with **Force reinstall** ticked: without it, DAP's Heal
   skips them, because they have no status check.
-- **Updating a 1.2.0.0 deployment to 1.2.1.0** changes nothing on the VMs: they
-  keep the installer copy they were installed with (`v1.0.0`), and the
-  deployment keeps the Script URL it was installed with. A reinstall of an
-  install node then runs that `v1.0.0` copy.
+- **Updating a 1.2.0.0 or 1.2.1.0 deployment to 1.2.2.0** changes nothing on
+  the VMs: they keep the installer copy they were installed with (`v1.0.0` or
+  `v1.3.1`), and the deployment keeps the Script URL it was installed with. A
+  reinstall of an install node then runs that copy, and `stop` still passes the
+  custom data path for it.
 - **After a refused or failed update**, the deployment keeps the new input
   values. Run another update with the values the VMs really have.
 - **Deployments created with 1.0.x** move to this version with an update to
@@ -395,8 +410,8 @@ These inputs appear in the **Velero Backup Configuration** group. Velero provide
 | Velero Version | `velero_version` | string | `v1.17.1` | Velero CLI/server version |
 | Velero AWS Plugin Version | `velero_aws_plugin_version` | string | `v1.13.0` | Velero AWS S3-compatible plugin version |
 | Velero S3 Endpoint URL | `velero_s3_url` | string | `""` | S3 endpoint URL (e.g. `https://s3.example.com:8333`) |
-| Velero S3 Access Key | `velero_s3_access_key` | string | `""` | S3 access key |
-| Velero S3 Secret Key | `velero_s3_secret_key` | string | `""` | S3 secret key |
+| Velero S3 Access Key | `velero_s3_access_key` | string | `""` | S3 access key. No single quotes, spaces or control characters, no double quotes around it, and no backslash before a double quote or `n` |
+| Velero S3 Secret Key | `velero_s3_secret_key` | string | `""` | S3 secret key. The same rules as the access key |
 | Velero S3 Bucket | `velero_bucket` | string | `velero` | S3 bucket name |
 | Velero Backup Namespaces | `velero_backup_namespaces` | string | `default` | Comma-separated namespaces to back up |
 | Velero Backup Schedule | `velero_backup_schedule` | string | `0 2 * * *` | Cron schedule for daily backups |
@@ -437,7 +452,7 @@ These inputs appear in the **Environment Configuration** group.
 | Join Mode | `join_mode` | string | `""` | Join type: `server` or `agent` (required for `join` task) |
 | Join Server FQDN/IP | `join_server` | string | `""` | FQDN or IP of the RKE2 server to join |
 | Join Token | `join_token` | string | `""` | Cluster join token from the RKE2 server |
-| Script URL | `script_url` | string | *(installer `v1.3.1`)* | URL of the `rke2_installer.sh` script; the default is the installer release this version was tested with, checked against its `SHA256SUMS` |
+| Script URL | `script_url` | string | *(installer `v1.4.0`)* | URL of the `rke2_installer.sh` script; the default is the installer release this version was tested with, checked against its `SHA256SUMS` |
 | Airgapped Mode | `offline_mode` | boolean | `false` | Enable air-gapped installation |
 | Offline Binary Configuration Secret | `offline_binary_secret` | secret_key | -- | Offline archive secret (shown when offline mode is enabled) |
 | Registry Authentication Secret | `registry_secret` | secret_key | -- | Registry authentication secret |
@@ -500,12 +515,14 @@ example `install velero` with new Velero settings).
   Heal doesn't uninstall RKE2 again. A Heal runs `install_app` only with
   **Force reinstall** ticked: without it, DAP's Heal skips `install_app`, which
   has no status check.
-- **Updating a 1.2.0.0 deployment to 1.2.1.0** changes nothing on the VM, and
-  the deployment keeps the Script URL it was installed with.
+- **Updating a 1.2.0.0 or 1.2.1.0 deployment to 1.2.2.0** changes nothing on
+  the VM, and the deployment keeps the Script URL it was installed with, so the
+  VM keeps its installer (`v1.0.0` or `v1.3.1`). Its uninstall still removes a
+  custom data path: `stop` passes it for those installers.
 - **Several deployments on one VM** (an `install` and then `install velero`, for
   example) share `~/rke2_installer.sh`. The newest deployment's installer
   replaces it, and the older deployment's uninstall or reinstall then runs that
-  one: on a VM that 1.2.0.0 installed, a 1.2.1.0 deployment brings `v1.3.1`.
+  one: on a VM that 1.2.1.0 installed, a 1.2.2.0 deployment brings `v1.4.0`.
 - To resize the VM under the cluster, update its **edge-cloudinit-linux**
   deployment with Force ticked (this deployment depends on it); RKE2 comes back
   after the VM restarts.

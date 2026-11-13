@@ -41,10 +41,10 @@ if [ -n "$out" ]; then cp "$f" "$out"; else cat "$f"; fi
 
 # The fake installer records each argument on its own line, and some settings.
 FAKE_INSTALLER = r'''#!/bin/sh
-SCRIPT_VERSION="1.3.1"
+SCRIPT_VERSION="__VERSION__"
 : > "$STUB_DIR/args"
 for a in "$@"; do printf '%s\n' "$a" >> "$STUB_DIR/args"; done
-for n in RKE2_VERSION CLUSTER_CIDR PVC_DATA RKE2_DATA RKE2_DATA_DIR REG_PASS JOIN_TOKEN TLS_SAN RKE2_FORCE_ONLINE CLUSTER_NAME; do
+for n in RKE2_VERSION CLUSTER_CIDR PVC_DATA KUBELET_DATA RKE2_DATA RKE2_DATA_DIR REG_PASS JOIN_TOKEN TLS_SAN RKE2_FORCE_ONLINE CLUSTER_NAME; do
   eval "v=\${$n-<unset>}"; printf '%s=%s\n' "$n" "$v" >> "$STUB_DIR/seen"
 done
 exit "${FAKE_RC:-0}"
@@ -64,7 +64,11 @@ class Bed:
         for name, body in STUBS.items():
             (self.bin / name).write_text(body)
             (self.bin / name).chmod(0o755)
-        (self.home / "rke2_installer.sh").write_text(FAKE_INSTALLER)
+        self.installer("1.4.0")
+
+    def installer(self, version):
+        """The fake ~/rke2_installer.sh, as the given release (its SCRIPT_VERSION line)."""
+        (self.home / "rke2_installer.sh").write_text(FAKE_INSTALLER.replace("__VERSION__", version))
         (self.home / "rke2_installer.sh").chmod(0o755)
 
     def run(self, shell, script, settings, workflow="install", active=""):
@@ -97,10 +101,15 @@ class Bed:
         shutil.rmtree(self.dir)
 
 
-# What installer v1.3.1 passes whole: shell syntax but no quote, backslash, whitespace or glob.
+# What every installer passes whole: shell syntax but no quote, backslash, whitespace or glob.
 AWKWARD = "p@ss$HOME`id`!&;|(#:x"
-# What rke2_app.sh refuses for it (registries.yaml unescaped, the image push unquoted).
+# What rke2_app.sh refuses with installer v1.3.1 and older (registries.yaml unescaped, the image push unquoted).
+# v1.3.2 and later pass them whole (R12).
 REFUSED = ["Zq9\"x", "Zq9\\x", "Zq9 x", "Zq9\tx", "Zq9*x", "Zq9?x", "Zq9[x"]
+# v1.3.2 and later take all but the tab: a control character is refused (images-pull-push v1.2.0 refuses it too).
+WHOLE = [pw for pw in REFUSED if "\t" not in pw]
+# Spec 21's full test password without the single quote, which the plugin's export line can't carry.
+FULL = "Aa1 !\"#$%&()*+,-./:;<=>?@[\\]^_`{|}~"
 
 
 class StandaloneAppTests(unittest.TestCase):
@@ -176,10 +185,32 @@ class StandaloneAppTests(unittest.TestCase):
             self.assertEqual(self.bed.args(), ["install"])
 
     def test_registry_password_refusals(self):
+        for version in ("1.3.1", "1.0.0", ""):
+            self.bed.installer(version)
+            self.check_refusals(version)
+
+    def test_registry_password_whole_on_v132_and_later(self):
+        for version in ("1.3.2", "1.4.0", "1.10.0"):
+            self.bed.installer(version)
+            for shell in SHELLS:
+                for pw in WHOLE + [FULL, " Aa1 x ", "--help"]:
+                    with self.subTest(version=version, shell=shell, pw=pw):
+                        rc = self.run_app(shell, RUN_ARG="install", REG_URL="reg.example.com:443", REG_USER="u", REG_PASS=pw)
+                        self.assertEqual(rc, 0, self.bed.read("log"))
+                        self.assertEqual(self.bed.args(), ["install", "-registry", "reg.example.com:443", "u", pw])
+                        self.assertNotIn(pw, self.bed.read("log"))
+                for pw in ("Aa1\nx", "Aa1\tx", "Aa1\x01x"):
+                    with self.subTest(version=version, shell=shell, pw=pw):
+                        rc = self.run_app(shell, RUN_ARG="install", REG_URL="reg.example.com:443", REG_USER="u", REG_PASS=pw)
+                        self.assertEqual(rc, 1)
+                        self.assertEqual(self.bed.args(), [])
+                        self.assertIn("control character", self.bed.read("log"))
+
+    def check_refusals(self, version):
         for shell in SHELLS:
             for task in ("install", "push", "join"):
                 for pw in REFUSED:
-                    with self.subTest(shell=shell, task=task, pw=pw):
+                    with self.subTest(version=version, shell=shell, task=task, pw=pw):
                         rc = self.run_app(shell, RUN_ARG=task, JOIN_MODE="agent", JOIN_SERVER="x.example.com",
                                           JOIN_TOKEN="K10", REG_URL="reg.example.com:443", REG_USER="u", REG_PASS=pw)
                         self.assertEqual(rc, 1)
@@ -249,15 +280,34 @@ class MultiNodeAppTests(unittest.TestCase):
                     self.assertEqual(seen["PVC_DATA"] == "<unset>", agent)
 
     def test_registry_password_refusals(self):
+        for version in ("1.3.1", ""):
+            self.bed.installer(version)
+            for shell in SHELLS:
+                for role in ("cp1", "cp", "agent"):
+                    for pw in REFUSED:
+                        with self.subTest(version=version, shell=shell, role=role, pw=pw):
+                            rc = self.bed.run(shell, self.script, {"ROLE": role, "JOIN_SERVER": "10.0.0.5",
+                                                                   "JOIN_TOKEN": "K10x", "REG_URL": "reg.example.com:443",
+                                                                   "REG_USER": "u", "REG_PASS": pw})
+                            self.assertEqual(rc, 1)
+                            self.assertEqual(self.bed.args(), [])
+
+    def test_registry_password_whole_on_v132_and_later(self):
+        self.bed.installer("1.4.0")
         for shell in SHELLS:
             for role in ("cp1", "cp", "agent"):
-                for pw in REFUSED:
+                for pw in WHOLE + [FULL]:
                     with self.subTest(shell=shell, role=role, pw=pw):
                         rc = self.bed.run(shell, self.script, {"ROLE": role, "JOIN_SERVER": "10.0.0.5",
                                                                "JOIN_TOKEN": "K10x", "REG_URL": "reg.example.com:443",
                                                                "REG_USER": "u", "REG_PASS": pw})
-                        self.assertEqual(rc, 1)
-                        self.assertEqual(self.bed.args(), [])
+                        self.assertEqual(rc, 0, self.bed.read("log"))
+                        self.assertEqual(self.bed.args()[-4:], ["-registry", "reg.example.com:443", "u", pw])
+                        self.assertNotIn(pw, self.bed.read("log"))
+                rc = self.bed.run(shell, self.script, {"ROLE": role, "JOIN_SERVER": "10.0.0.5", "JOIN_TOKEN": "K10x",
+                                                       "REG_URL": "reg.example.com:443", "REG_USER": "u",
+                                                       "REG_PASS": "Aa1\nx"})
+                self.assertEqual(rc, 1)
 
     def test_token_check(self):
         for shell in SHELLS:
@@ -304,6 +354,24 @@ class StopTests(unittest.TestCase):
                         self.bed.run(shell, script, {"RUN_ARG": "install", "RKE2_DATA": data}, "uninstall")
                         self.assertEqual(self.bed.seen()["RKE2_DATA_DIR"], "<unset>")
 
+    def test_paths_tidied(self):
+        # /opt//rke2/ would leave the pods running: Rancher's killall matches the path as typed.
+        for shell in SHELLS:
+            for script, settings in (("tech-ops/scripts/rke2_stop.sh", {"RUN_ARG": "install"}),
+                                     ("multi-node/scripts/rke2_stop.sh", {})):
+                for typed, tidy in (("/opt//rke2/", "/opt/rke2"), ("//data///rke2", "/data/rke2"), ("/opt/rke2", "/opt/rke2"),
+                                    ("/opt/rke2/", "/opt/rke2"), ("/", "/")):
+                    with self.subTest(shell=shell, script=script, typed=typed):
+                        rc = self.bed.run(shell, script, {**settings, "RKE2_DATA": typed, "KUBELET_DATA": typed + "k/",
+                                                          "PVC_DATA": "//pvc//"}, "uninstall")
+                        self.assertEqual(rc, 0)
+                        seen = self.bed.seen()
+                        self.assertEqual(seen["RKE2_DATA"], tidy)
+                        self.assertEqual(seen["RKE2_DATA_DIR"], tidy)
+                        self.assertEqual(seen["PVC_DATA"], "/pvc")
+                        self.assertNotIn("//", seen["KUBELET_DATA"])
+                        self.assertFalse(seen["KUBELET_DATA"].endswith("/"))
+
     def test_multi_node(self):
         for shell in SHELLS:
             for workflow, expected in [("uninstall", ["uninstall"]), ("scale", ["uninstall"]), ("heal", []), ("update", [])]:
@@ -318,8 +386,8 @@ class StopTests(unittest.TestCase):
 
 
 class PrecheckTests(unittest.TestCase):
-    url = "https://github.com/Chubtoad5/rke2-installer/releases/download/v1.3.1/rke2_installer.sh"
-    body = b"#!/bin/sh\nSCRIPT_VERSION=\"1.3.1\"\n"
+    url = "https://github.com/Chubtoad5/rke2-installer/releases/download/v1.4.0/rke2_installer.sh"
+    body = b"#!/bin/sh\nSCRIPT_VERSION=\"1.4.0\"\n"
 
     def setUp(self):
         self.bed = Bed()

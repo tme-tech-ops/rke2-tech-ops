@@ -95,7 +95,7 @@ class DefinitionsTests(unittest.TestCase):
         self.assertFalse(op(nodes(STANDALONE)["env_postcheck"], "create")["inputs"].get("use_sudo", False))
 
 
-PIN = "https://github.com/Chubtoad5/rke2-installer/releases/download/v1.3.1/rke2_installer.sh"
+PIN = "https://github.com/Chubtoad5/rke2-installer/releases/download/v1.4.0/rke2_installer.sh"
 
 GOOD = {
     "rke2_version": ["v1.34.5+rke2r1", "v1.33.13+rke2r2"],
@@ -108,6 +108,9 @@ GOOD = {
     "velero_backup_namespaces": ["", "default", "default,apps"],
     "velero_backup_schedule": ["", "0 2 * * *", "@daily", "0 */6 * * MON-FRI"],
     "velero_backup_ttl": ["720h", "720h0m0s"],
+    # Installer v1.4.0 writes every other key as it is (R15).
+    "velero_s3_access_key": ["", "AKIAIOSFODNN7EXAMPLE", "a\"b", "ab\\c", "a#b;c", "abc\""],
+    "velero_s3_secret_key": ["", "wJalrXUtnFEMI/K7MDENG+bPxRfiCY=", "\\m", "x\\"],
     "monitor_exclude_ns": ["kube-system kube-public default"],
     "prometheus_storage_size": ["50Gi", "1.5Ti"],
     "helm_version": ["", "4.0.1", "v3.12.0"],
@@ -123,6 +126,9 @@ BAD = {
     "cluster_name": ["Edge Lab", "edge'lab", "-edge"],
     "velero_backup_namespaces": ["*", "default apps", "a'b"],
     "velero_backup_schedule": ["0 2 * * *'", "0  2 * * *", "$(id)"],
+    # What installer v1.4.0 refuses because Velero's credentials file would read it changed (R15).
+    "velero_s3_access_key": ["\"abc\"", "\"", "ab\\\"c", "ab\\nc", "a b", "a'b", "a\x01b"],
+    "velero_s3_secret_key": ["\"\"", "\\n", " ab", "\tab"],
     "monitor_exclude_ns": ["kube-system  default", "a*b"],
     "helm_version": ["4.0 .1", "'4'"],
     "script_url": ["https://example.com/x/install.sh", "https://example.com/x'y/rke2_installer.sh",

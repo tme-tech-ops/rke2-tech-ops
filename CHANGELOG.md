@@ -5,6 +5,33 @@ the catalog revision to upload each entry point as (see the README): the
 multi-node blueprint (`rke2_tech_ops_multi-node.yaml`) and the standalone
 blueprint (`rke2_tech_ops.yaml`) share it.
 
+## 1.2.2.0 - unreleased
+
+Moves to rke2-installer `v1.4.0` in both entry points, which passes any registry
+password whole. Updating a 1.2.1.0 deployment to it changes nothing on the VMs.
+
+- Changed: `script_url` defaults to the installer's `v1.4.0` release asset.
+- Changed: the registry password is checked against the installer on the VM.
+  With `v1.3.2` or later it reaches `registries.yaml` and the image push whole,
+  and only a control character, such as a newline, stops the install. With an
+  older one (an older airgapped package) the install still stops for a double
+  quote, a backslash, a space or tab, `*`, `?` or `[`, as in 1.2.1.0. A single
+  quote stays unusable: DAP's fabric plugin passes settings on an `export` line
+  that the blueprint single-quotes.
+- Changed: `velero_s3_access_key` and `velero_s3_secret_key` also refuse a key
+  in double quotes, a lone double quote, a backslash before a double quote or
+  `n`, and control characters. Installer `v1.4.0` refuses them, because Velero's
+  credentials file would read them changed and every backup would fail.
+- Changed: `stop` writes `rke2_data`, `kubelet_data` and `pvc_data` with single
+  slashes and no slash at the end before the uninstall, so a path typed as
+  `/opt//rke2/` doesn't leave RKE2's pods running. It still passes
+  `RKE2_DATA_DIR`, which installer `v1.3.2` and later set themselves, for VMs that
+  run an older installer.
+- Documented: the image push goes through images-pull-push `v1.2.0`, so a
+  registry username can't contain a colon or start or end with a space, and a
+  registry password that starts or ends with a space needs Docker 29.3 or later
+  on the VM.
+
 ## 1.2.1.0 - 2026-11-11
 
 Moves to rke2-installer `v1.3.1` and fixes what was wrong in 1.2.0.0, in both
