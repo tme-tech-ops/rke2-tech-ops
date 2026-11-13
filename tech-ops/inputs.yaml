@@ -327,8 +327,8 @@ inputs:
       S3 access key for Velero backup storage
     default: ""
     constraints:
-      - pattern: '^(?!".*"$)(?!"$)(?!.*\\["n])[^''\s\x00-\x1f\x7f]*$'
-        error_message: "No single quotes, spaces or control characters, no double quotes around the key, and no backslash before a double quote or n: Velero's credentials file would change them."
+      - pattern: '^(?!\(\))(?!".*"$)(?!"$)(?!.*\\["n])[^''\s\x00-\x1f\x7f]*$'
+        error_message: "No single quotes, spaces or control characters, no double quotes around the key, no backslash before a double quote or n (Velero's credentials file would change them), and no () at the start (sudo drops it)."
     display:
       group: velero_config
       index: 15
@@ -343,8 +343,8 @@ inputs:
       S3 secret key for Velero backup storage
     default: ""
     constraints:
-      - pattern: '^(?!".*"$)(?!"$)(?!.*\\["n])[^''\s\x00-\x1f\x7f]*$'
-        error_message: "No single quotes, spaces or control characters, no double quotes around the key, and no backslash before a double quote or n: Velero's credentials file would change them."
+      - pattern: '^(?!\(\))(?!".*"$)(?!"$)(?!.*\\["n])[^''\s\x00-\x1f\x7f]*$'
+        error_message: "No single quotes, spaces or control characters, no double quotes around the key, no backslash before a double quote or n (Velero's credentials file would change them), and no () at the start (sudo drops it)."
     display:
       group: velero_config
       index: 20

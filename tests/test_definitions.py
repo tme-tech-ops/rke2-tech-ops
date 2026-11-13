@@ -128,7 +128,8 @@ BAD = {
     "velero_backup_schedule": ["0 2 * * *'", "0  2 * * *", "$(id)"],
     # What installer v1.4.0 refuses because Velero's credentials file would read it changed (R15).
     "velero_s3_access_key": ["\"abc\"", "\"", "ab\\\"c", "ab\\nc", "a b", "a'b", "a\x01b"],
-    "velero_s3_secret_key": ["\"\"", "\\n", " ab", "\tab"],
+    "velero_s3_secret_key": ["\"\"", "\\n", " ab", "\tab", "(){x}", "()"],
+    # sudo -E drops a value starting with () (sudoers: a possible bash function), found in r26 testing.
     "monitor_exclude_ns": ["kube-system  default", "a*b"],
     "helm_version": ["4.0 .1", "'4'"],
     "script_url": ["https://example.com/x/install.sh", "https://example.com/x'y/rke2_installer.sh",
