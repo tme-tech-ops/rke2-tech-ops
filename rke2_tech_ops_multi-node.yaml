@@ -40,6 +40,7 @@ input_groups:
       - cp_1_vm_user_name
       - cp_1_vm_password
       - install_ingress
+      - ingress_controller
       - install_servicelb
       - install_local_path_provisioner
       - local_path_provisioner_version
@@ -327,7 +328,7 @@ labels:
       - rke2-tech-ops
   version:
     values:
-      - "1.2.2.0"
+      - "1.3.0.0"
 
 blueprint_labels:
   env:

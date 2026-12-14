@@ -7,6 +7,17 @@ dsl_definitions:
     implementation: multi-node/scripts/no_drift.py
     executor: central_deployment_agent
 
+  # Looks up the node a VM runs on, right before a step connects to it: on a
+  # cluster the VM can move. Every node with a fabric operation needs it as
+  # precreate (create, poststart) and prestop (stop); proxy_settings then reads
+  # what it found from SELF.
+  base_vm_node: &base_vm_node
+    implementation: multi-node/scripts/vm_node.py
+    executor: central_deployment_agent
+    inputs:
+      vm_ref: { get_attribute: [base_vm, capabilities, vm_name_id] }
+      stored_target_id: { get_attribute: [base_vm, capabilities, proxy_target_id] }
+
   # stop of the RKE2 install nodes: uninstalls RKE2 only when the deployment is
   # uninstalled (or a node is scaled away). A reinstall or Heal keeps it.
   # See multi-node/scripts/rke2_stop.sh.
@@ -49,7 +60,7 @@ dsl_definitions:
     proxy_settings:
       auto_resolve: false
       enable_socks5: false
-      target_id: { get_attribute: [base_vm, capabilities, proxy_target_id] }
+      target_id: { get_attribute: [SELF, proxy_target_id] }
       target_ip: { get_attribute: [base_vm, capabilities, vm_name_id] }
 
   env_postcheck_inputs: &env_postcheck_inputs
@@ -69,7 +80,7 @@ dsl_definitions:
     proxy_settings:
       auto_resolve: false
       enable_socks5: false
-      target_id: { get_attribute: [base_vm, capabilities, proxy_target_id] }
+      target_id: { get_attribute: [SELF, proxy_target_id] }
       target_ip: { get_attribute: [base_vm, capabilities, vm_name_id] }
 
 # App deploy: the installer's settings, for every node's rke2_app.sh. Agents
@@ -83,6 +94,14 @@ dsl_definitions:
     SERVICE_CIDR: { concat: ["'", { get_input: service_cidr }, "'"] }
     MAX_PODS: { get_input: max_pods }
     INSTALL_INGRESS: { get_input: install_ingress }
+    # Empty = RKE2's default for the version: Traefik from 1.36, NGINX before.
+    INGRESS_CONTROLLER:
+      concat:
+        - "'"
+        - jmespath:
+            - "([0] == 'Traefik' && 'traefik') || ([0] == 'NGINX' && 'ingress-nginx') || ''"
+            - [{ get_input: ingress_controller }]
+        - "'"
     INSTALL_SERVICELB: { get_input: install_servicelb }
     LOCAL_PATH_PROVISIONER_VERSION: { concat: ["'", { jmespath: ["[0] || ''", [{ get_input: local_path_provisioner_version }]] }, "'"] }
     INSTALL_DNS_UTILITY: { get_input: install_dns_utility }
@@ -231,10 +250,10 @@ node_templates:
             vm_hostname: { get_input: cp_1_hostname }
             # CP1's disks can change with any number of control planes: CP2-3
             # keep theirs, so at most one control plane restarts for a disk
-            # change.
+            # change. A disk without a path goes in the OS disk's datastore.
             additional_disks:
               jmespath:
-                - "([0] && [1]) || `[]`"
+                - concat: ["([0] && [1][].merge(@, {disk: disk || '", { get_input: cp_1_disk_wrapper }, "'})) || `[]`"]
                 - - { get_input: cp_1_add_disks }
                   - { get_input: cp_1_additional_disks }
             usb:
@@ -276,6 +295,7 @@ node_templates:
     type: dell.nodes.Root
     interfaces:
       dell.interfaces.lifecycle:
+        precreate: *base_vm_node
         create:
           implementation: fabric.fabric_plugin.tasks.run_script
           inputs:
@@ -289,6 +309,7 @@ node_templates:
     type: dell.nodes.Root
     interfaces:
       dell.interfaces.lifecycle:
+        precreate: *base_vm_node
         create:
           executor: central_deployment_agent
           implementation: fabric.fabric_plugin.tasks.run_script
@@ -298,13 +319,14 @@ node_templates:
               env:
                 <<: *rke2_env
                 ROLE: cp1
+                OFFLINE_MODE: { get_input: offline_mode }
                 PUSH_IMAGES: { jmespath: ["[0] && 'true' || 'false'", [{ get_input: push_images }]] }
             hide_output: { get_input: hide_log_output }
             non_recoverable_error_exit_codes: [1]
             proxy_settings:
               auto_resolve: false
               enable_socks5: false
-              target_id: { get_attribute: [base_vm, capabilities, proxy_target_id] }
+              target_id: { get_attribute: [SELF, proxy_target_id] }
               target_ip: { get_attribute: [base_vm, capabilities, vm_name_id] }
             fabric_env:
               host_string: { get_attribute: [base_vm, capabilities, vm_name_id] }
@@ -312,6 +334,7 @@ node_templates:
               key: { get_secret: { get_attribute: [base_vm, capabilities, vm_ssh_private_key] } }
               port: 22
         check_drift: *no_drift
+        prestop: *base_vm_node
         stop:
           executor: central_deployment_agent
           implementation: fabric.fabric_plugin.tasks.run_script
@@ -320,7 +343,7 @@ node_templates:
             proxy_settings:
               auto_resolve: false
               enable_socks5: false
-              target_id: { get_attribute: [base_vm, capabilities, proxy_target_id] }
+              target_id: { get_attribute: [SELF, proxy_target_id] }
               target_ip: { get_attribute: [base_vm, capabilities, vm_name_id] }
             fabric_env:
               host_string: { get_attribute: [base_vm, capabilities, vm_name_id] }
@@ -335,6 +358,7 @@ node_templates:
     type: dell.nodes.Root
     interfaces:
       dell.interfaces.lifecycle:
+        precreate: *base_vm_node
         create:
           implementation: fabric.fabric_plugin.tasks.run_script
           inputs:

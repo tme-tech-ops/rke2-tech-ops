@@ -27,6 +27,17 @@ at_least() {
     [ -n "$1" ] && [ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n 1)" = "$2" ]
 }
 
+# held <name>: what the offline package says it holds (rke2-save-version.txt).
+held() { sed -n "s/^# $1: //p" ~/rke2-save-version.txt 2>/dev/null | head -n 1; }
+# compare <name in the package's list> <version in the form>: notes a difference in $wrong.
+wrong=""
+compare() {
+    have="$(held "$1")"
+    want="$(value "$2")"
+    [ -z "$have" ] || [ -z "$want" ] || [ "$have" = "$want" ] \
+        || wrong="${wrong}${wrong:+; }$1: the package has ${have}, the form says ${want}"
+}
+
 role="${ROLE:-}"
 tls_san="$(value "${TLS_SAN:-}")"
 reg_url="$(value "${REG_URL:-}")"
@@ -35,16 +46,19 @@ reg_pass="$(value "${REG_PASS:-}")"
 push_images=$(printf '%s' "$(value "${PUSH_IMAGES:-false}")" | tr '[:upper:]' '[:lower:]')
 join_server="$(value "${JOIN_SERVER:-}")"
 join_token="$(value "${JOIN_TOKEN:-}")"
+offline_mode=$(printf '%s' "${OFFLINE_MODE:-false}" | tr '[:upper:]' '[:lower:]')
 # They reach the installer as arguments only, so its environment holds no copy.
-unset ROLE TLS_SAN REG_URL REG_USER REG_PASS PUSH_IMAGES JOIN_SERVER JOIN_TOKEN
+unset ROLE TLS_SAN REG_URL REG_USER REG_PASS PUSH_IMAGES JOIN_SERVER JOIN_TOKEN OFFLINE_MODE
 # The installer the precheck put in the home directory, and its version.
 installer=$(sed -n 's/^SCRIPT_VERSION=//p' ~/rke2_installer.sh 2>/dev/null | tr -d '"' | head -n 1)
 
+pushes=false
 case "$role" in
     cp1)
         set -- install
         shown=install
         if [ -n "$reg_url" ] && [ "$push_images" = "true" ]; then
+            pushes=true
             set -- install push
             shown="install push"
         fi
@@ -71,7 +85,7 @@ case "$role" in
             # Only servers read these. Left out, the agent's installer doesn't warn
             # that it ignores them.
             unset CLUSTER_CIDR SERVICE_CIDR INSTALL_SERVICELB INSTALL_LOCAL_PATH_PROVISIONER \
-                INSTALL_DNS_UTILITY CONTROL_PLANE_TAINT PVC_DATA
+                INSTALL_DNS_UTILITY CONTROL_PLANE_TAINT PVC_DATA INGRESS_CONTROLLER
         fi
         ;;
     *) fail "Unknown role '${role}'." ;;
@@ -98,7 +112,7 @@ if [ -n "$reg_url" ]; then
     else
         case "$reg_pass" in
             *[\"\\[:space:]*?[]*)
-                fail "The registry password has a double quote, a backslash, a space or tab, or *, ? or [, which installer ${installer:-(unknown version)} can't pass to the registry. Installer v1.3.2 and later take them: save the airgapped package with v1.4.0, or use a registry password without them." ;;
+                fail "The registry password has a double quote, a backslash, a space or tab, or *, ? or [, which installer ${installer:-(unknown version)} can't pass to the registry. Installer v1.3.2 and later take them: save a new airgapped package, or use a registry password without them." ;;
         esac
     fi
     set -- "$@" -registry "$reg_url" "$reg_user" "$reg_pass"
@@ -107,6 +121,24 @@ fi
 
 cd ~ || fail "No home directory."
 [ -x ./rke2_installer.sh ] || fail "~/rke2_installer.sh is missing: the precheck didn't put it there."
+# An offline package holds one RKE2 version. Installers before v2.1.0 don't compare:
+# they'd install the package's RKE2 whatever the form says.
+if [ "$offline_mode" = "true" ]; then
+    compare "RKE2 Version" "${RKE2_VERSION:-}"
+    [ -z "$wrong" ] || fail "The offline package holds another version than the form. ${wrong}. Nothing was changed on this VM. Save a new package with this version, or enter the package's version in the form."
+fi
+
+# Airgapped, installer v2.1.0 pushes RKE2's own images first, and stops when the VM has
+# no Docker: the Docker packages are in its second archive of images. So Docker is
+# installed from that archive first. Older installers push that one first.
+if [ "$offline_mode" = "true" ] && [ "$pushes" = "true" ] && at_least "$installer" 2.1.0 && ! command -v docker >/dev/null 2>&1; then
+    images="$(ls -t rke2-install/rke2-utilities/container_images_*.tar.gz 2>/dev/null | head -n 1)"
+    [ -n "$images" ] || fail "The VM has no Docker, which the push needs, and the offline package has no Docker packages. Save a new package."
+    log "Installing Docker from the offline package: the push needs it."
+    sudo ./rke2-install/rke2-utilities/image_pull_push.sh docker -f "$images" \
+        || fail "Docker couldn't be installed from the offline package, and the push needs it."
+fi
+
 log "Running: rke2_installer.sh ${shown} (installer ${installer})"
 sudo -E ./rke2_installer.sh "$@"
 rc=$?

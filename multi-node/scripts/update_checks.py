@@ -1,6 +1,6 @@
 """Makes an update the cluster's VMs must not take fail visibly.
 
-Two kinds of change are refused, and the VMs stay as they are:
+Three kinds of change are refused, and the VMs stay as they are:
 
 - A disk that would shrink. The utility VM leaves the VM alone (the Endpoint
   refuses to shrink a disk, and a failed VM update can turn into delete +
@@ -13,6 +13,8 @@ Two kinds of change are refused, and the VMs stay as they are:
   follows the profile while CP2-3 keep theirs: one restart, quorum kept.)
   Disks don't need this: only CP1's disks can change, so at most one control
   plane restarts for a disk change.
+- A change to a VM that has moved to another cluster node and was never changed
+  before. DDPC 4.4 would remove its management NIC for good (mgmt_nic_risks).
 
 This node makes the reason visible: its check_drift reports it as drift, so its
 update operation runs and fails with the reason; with automatic reinstall it is
@@ -27,7 +29,10 @@ block it (see force_warnings). Warnings never fail the update.
 
 The same script runs as check_drift, update and create (ctx.operation.name).
 """
+import os
 import re
+
+import requests
 
 from dell import ctx
 from dell.exceptions import NonRecoverableError
@@ -36,6 +41,8 @@ from dell.state import ctx_parameters as inputs
 
 ACTIVE = ("pending", "queued", "started", "scheduled")
 UNITS = {"KB": 2**10, "MB": 2**20, "GB": 2**30, "TB": 2**40, "PB": 2**50}
+GATEWAY = os.getenv("EO_URL", "internal-ingress-gateway.istio-system.svc.cluster.local")
+VMS_URL = "http://{0}/compute/api/v2/vms?search=extra.ece_ref_name:{1}"
 END_STATES = ("deployed", "uninstalled", "uninstall_cancelled", "install_cancelled")
 VM_NODES = ("base_vm", "add_cp_vm", "add_ag_vm")
 
@@ -156,6 +163,77 @@ def problem(client, children):
     return " ".join(reasons) or None
 
 
+def vm_changes(want, size, applied):
+    """Does the update change this VM? Compares the settings an update can change:
+    vCPUs, memory and disks (size is the profile its role uses, None when the VM
+    keeps its sizes)."""
+    limits = applied.get("resource_constraints") or {}
+    if size and (size.get("vcpus") != limits.get("cpu")
+                 or to_bytes(size.get("memory")) != to_bytes(limits.get("memory"))
+                 or to_bytes(want.get("storage")) != to_bytes(limits.get("storage"))):
+        return True
+    return (disk_sizes(want.get("disks") if want.get("add_disks") else [], requested=True)
+            != disk_sizes(applied.get("additional_disks")))
+
+
+def moved_to(props):
+    """The node this VM moved to, if it has its management NIC. None if it didn't move."""
+    ref = (props.get("vm_details") or {}).get("name")
+    created_on = (props.get("expected_configuration") or {}).get("location")
+    if not ref or not created_on:
+        return None
+    response = requests.get(VMS_URL.format(GATEWAY, ref), timeout=30)
+    response.raise_for_status()
+    for record in response.json().get("results") or []:
+        extra = record.get("extra") or {}
+        if extra.get("ece_ref_name") != ref or not extra.get("cluster_id"):
+            continue
+        taps = [(t.get("vmInterface") or {}).get("name") for t in extra.get("tap_interfaces") or []]
+        if extra.get("parent_id") not in (None, created_on) and "MGMT-VNIC" in taps:
+            return extra["parent_id"]
+    return None
+
+
+def mgmt_nic_risks(client, children):
+    """VMs this update would cut off. On a DDPC 4.4 cluster, a VM whose first
+    change comes after a move loses its management NIC for good. One change
+    before the move makes it safe: the one the utility blueprint (1.3.0.0 and
+    later) sends at install, or an earlier update (update_vm_config)."""
+    several = int(inputs.get("control_planes") or 1) > 1
+    vms = {vm["name"]: vm for vm in inputs.get("vms") or [] if vm.get("name")}
+    cp1 = next(iter(vms), None)  # CP1 is first in the list
+    found = []
+    for child_id in children:
+        for vm in client.node_instances.list(deployment_id=child_id, node_id="vm"):
+            props = vm.runtime_properties or {}
+            applied = props.get("expected_configuration") or {}
+            name = applied.get("name")
+            want = vms.get(name)
+            if not want or props.get("update_vm_config"):
+                continue
+            if want.get("role") == "control_plane":
+                if name != cp1:
+                    continue  # CP2-3's sizes and disks never change
+                # With several control planes the profile doesn't reach CP1 either.
+                size = None if several else inputs.get("cp_profile")
+            else:
+                size = inputs.get("ag_profile")
+            if not vm_changes(want, size, applied):
+                continue
+            infos = client.node_instances.list(deployment_id=child_id, node_id="vm_info")
+            if any((i.runtime_properties or {}).get("mgmt_nic_kept") for i in infos):
+                continue
+            node = moved_to(props)
+            if node:
+                found.append(f"{name} (created on {applied['location']}, now on {node})")
+    if not found:
+        return None
+    return ("These VMs moved to another node and were never changed before: " + ", ".join(found)
+            + ". Changing them now would remove their management NIC for good (a DDPC 4.4 problem), and "
+            "blueprints could no longer reach them. No VM was changed. Update again with these VMs' "
+            "current settings. To get other sizes, deploy a new cluster.")
+
+
 def changes_something(record):
     """Does the update change an input or the blueprint? The record's new_inputs
     hold only the inputs the update sent; old_inputs hold all of them."""
@@ -221,6 +299,11 @@ def main():
         if updating(client):  # not install, nor the check_drift workflow
             children = vm_deployments(client)
             reason = problem(client, children)
+            if not reason:
+                try:
+                    reason = mgmt_nic_risks(client, children)
+                except Exception as err:  # can't tell: the utility VM checks it again
+                    ctx.logger.warning(f"update checks: could not check whether a VM has moved ({err})")
             if op == "check_drift" and not reason:
                 try:
                     for warning in force_warnings(client, children):

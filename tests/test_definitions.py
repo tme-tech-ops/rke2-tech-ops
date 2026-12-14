@@ -6,6 +6,7 @@ import re
 import unittest
 from pathlib import Path
 
+import jmespath
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -95,10 +96,10 @@ class DefinitionsTests(unittest.TestCase):
         self.assertFalse(op(nodes(STANDALONE)["env_postcheck"], "create")["inputs"].get("use_sudo", False))
 
 
-PIN = "https://github.com/Chubtoad5/rke2-installer/releases/download/v1.4.0/rke2_installer.sh"
+PIN = "https://github.com/Chubtoad5/rke2-installer/releases/download/v2.1.0/rke2_installer.sh"
 
 GOOD = {
-    "rke2_version": ["v1.34.5+rke2r1", "v1.33.13+rke2r2"],
+    "rke2_version": ["v1.36.6+rke2r1", "v1.36.12+rke2r10", "v1.34.5+rke2r1", "v1.33.13+rke2r2", "v1.9.1+rke2r1"],
     "cluster_cidr": ["10.42.0.0/16", "10.42.0.0/16,2001:cafe:42::/56"],
     "rke2_data": ["default", "/opt/rke2", "/data/rke2-data_1"],
     "tls_san": ["", "rke2.example.com", "192.168.1.50"],
@@ -117,7 +118,7 @@ GOOD = {
     "script_url": [PIN, "https://example.com/x/rke2_installer.sh"],
 }
 BAD = {
-    "rke2_version": ["1.34.5", "v1.34.5", "v1.34.5+rke2r1'"],
+    "rke2_version": ["1.34.5", "v1.34.5", "v1.34.5+rke2r1'", "v1.37.0+rke2r1", "v1.37.3+rke2r1", "v1.40.1+rke2r1", "v1.100.0+rke2r1", "v2.0.0+rke2r1"],
     "cluster_cidr": ["10.42.0.0", "10.42.0.0/16 ", "a'b/16"],
     "rke2_data": ["relative/path", "/opt/rke 2", "/opt/'x", ""],
     "tls_san": ["https://rke2.example.com", "Rke2.Example.com", "rke2", "a'b.com"],
@@ -180,6 +181,27 @@ class InputPatternTests(unittest.TestCase):
                     if "pattern" in c and isinstance(default, str):
                         with self.subTest(file=path, input=name):
                             self.assertTrue(re.search(c["pattern"], default))
+
+    def test_ingress_controller(self):
+        """The list's values reach the installer as its own words, and Automatic as empty."""
+        for path, defs in ((STANDALONE, "tech-ops/inputs.yaml"), (BASE, "multi-node/deploy_inputs.yaml"),
+                           (SCALE, "multi-node/deploy_inputs.yaml")):
+            node = {STANDALONE: "install_app", BASE: "install_app", SCALE: "install_cp"}[path]
+            expression = process(op(nodes(path)[node], "create"))["INGRESS_CONTROLLER"]["concat"][1]["jmespath"][0]
+            spec = inputs(defs)["ingress_controller"]
+            self.assertEqual("Automatic", spec["default"])
+            found = {v: jmespath.search(expression, [v]) for v in spec["constraints"][0]["valid_values"] + [None]}
+            self.assertEqual({"Automatic": "", "Traefik": "traefik", "NGINX": "ingress-nginx", None: ""}, found, path)
+
+    def test_every_visible_input_is_in_a_group(self):
+        for main, files in (("rke2_tech_ops.yaml", ["tech-ops/inputs.yaml"]),
+                            ("rke2_tech_ops_multi-node.yaml", ["multi-node/deploy_inputs.yaml"])):
+            groups = yaml.safe_load((ROOT / main).read_text())["input_groups"]
+            for path in files:
+                for name, spec in inputs(path).items():
+                    if not spec.get("hidden"):
+                        with self.subTest(input=name, file=path):
+                            self.assertIn(name, groups[spec["display"]["group"]]["inputs"])
 
     def test_pin(self):
         for path in ("tech-ops/inputs.yaml", "multi-node/deploy_inputs.yaml"):

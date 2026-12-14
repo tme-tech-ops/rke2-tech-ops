@@ -32,6 +32,14 @@ dsl_definitions:
     SERVICE_CIDR: { concat: ["'", { get_input: service_cidr }, "'"] }
     MAX_PODS: { get_input: max_pods }
     INSTALL_INGRESS: { get_input: install_ingress }
+    # Empty = RKE2's default for the version: Traefik from 1.36, NGINX before.
+    INGRESS_CONTROLLER:
+      concat:
+        - "'"
+        - jmespath:
+            - "([0] == 'Traefik' && 'traefik') || ([0] == 'NGINX' && 'ingress-nginx') || ''"
+            - [{ get_input: ingress_controller }]
+        - "'"
     INSTALL_SERVICELB: { get_input: install_servicelb }
     LOCAL_PATH_PROVISIONER_VERSION: { concat: ["'", { jmespath: ["[0] || ''", [{ get_input: local_path_provisioner_version }]] }, "'"] }
     INSTALL_DNS_UTILITY: { get_input: install_dns_utility }
@@ -77,11 +85,22 @@ dsl_definitions:
     key: { get_secret: { get_environment_capability: vm_ssh_private_key } }
     port: 22
 
+  # target_id is the node the VM runs on now, from vm_node (below).
   vm_proxy_settings: &vm_proxy_settings
     auto_resolve: false
     enable_socks5: false
-    target_id: { get_environment_capability: proxy_target_id }
+    target_id: { get_attribute: [SELF, proxy_target_id] }
     target_ip: { get_environment_capability: vm_name_id }
+
+  # Looks up the node the VM runs on, right before a step connects to it: on a
+  # cluster the VM can move. Every node with a fabric operation needs it as
+  # precreate (create, start), preupdate (update) and prestop (stop).
+  vm_node: &vm_node
+    implementation: tech-ops/scripts/vm_node.py
+    executor: central_deployment_agent
+    inputs:
+      vm_ref: { get_environment_capability: vm_name_id }
+      stored_target_id: { get_environment_capability: proxy_target_id }
 
 # Get VM info
   get_vm_info_inputs: &get_vm_info_inputs
@@ -96,9 +115,11 @@ node_templates:
     type: dell.nodes.Root
     interfaces:
       dell.interfaces.lifecycle:
+        precreate: *vm_node
         start:
           implementation: fabric.fabric_plugin.tasks.run_script
           inputs: *get_vm_info_inputs
+        preupdate: *vm_node
         update:
           implementation: fabric.fabric_plugin.tasks.run_script
           inputs: *get_vm_info_inputs
@@ -109,6 +130,7 @@ node_templates:
     type: dell.nodes.Root
     interfaces:
       dell.interfaces.lifecycle:
+        precreate: *vm_node
         create:
           implementation: fabric.fabric_plugin.tasks.run_script
           inputs:
@@ -136,6 +158,7 @@ node_templates:
     type: dell.nodes.Root
     interfaces:
       dell.interfaces.lifecycle:
+        precreate: *vm_node
         create:
           executor: central_deployment_agent
           implementation: fabric.fabric_plugin.tasks.run_script
@@ -145,6 +168,7 @@ node_templates:
               env:
                 <<: *rke2_env
                 RUN_ARG: *install_task
+                OFFLINE_MODE: { get_input: offline_mode }
                 TLS_SAN: { concat: ["'", { jmespath: ["[0] || ''", [{ get_input: tls_san }]] }, "'"] }
                 JOIN_MODE: { concat: ["'", { jmespath: ["[0] || ''", [{ get_input: join_mode }]] }, "'"] }
                 JOIN_SERVER: { concat: ["'", { jmespath: ["[0] || ''", [{ get_input: join_server }]] }, "'"] }
@@ -157,6 +181,7 @@ node_templates:
             fabric_env: *vm_fabric_env
             non_recoverable_error_exit_codes: [1]
         check_drift: *no_drift
+        prestop: *vm_node
         stop:
           executor: central_deployment_agent
           implementation: fabric.fabric_plugin.tasks.run_script
@@ -177,6 +202,7 @@ node_templates:
     type: dell.nodes.Root
     interfaces:
       dell.interfaces.lifecycle:
+        precreate: *vm_node
         create:
           implementation: fabric.fabric_plugin.tasks.run_script
           inputs:
