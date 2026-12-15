@@ -9,11 +9,12 @@ inputs:
     allow_update: false
     display_label: RKE2 Version
     description: |
-      RKE2 Kubernetes version to install
-    default: "v1.34.5+rke2r1"
+      RKE2 Kubernetes version to install, up to 1.36. With an offline package, the
+      version the package was saved with.
+    default: "v1.36.6+rke2r1"
     constraints:
-      - pattern: '^v[0-9]+\.[0-9]+\.[0-9]+\+rke2r[0-9]+$'
-        error_message: "Enter an RKE2 version such as v1.34.5+rke2r1."
+      - pattern: '^v1\.([0-9]|[12][0-9]|3[0-6])\.[0-9]+\+rke2r[0-9]+$'
+        error_message: "Enter an RKE2 version up to 1.36, such as v1.36.6+rke2r1. The installer doesn't support 1.37 and later yet."
     display:
       group: basic_deploy
       index: 0
@@ -134,14 +135,36 @@ inputs:
     hidden: false
     required: true
     allow_update: false
-    display_label: Install NGINX Ingress
+    display_label: Install Ingress Controller
     description: |
-      Install the default RKE2 NGINX ingress controller. A server with it needs
-      iptables on the VM: the installer stops early without it.
+      Install RKE2's built-in ingress controller (see Ingress Controller). A server
+      with it needs iptables on the VM: the installer stops early without it.
     default: false
     constraints:
       - valid_values: [true, false]
         error_message: Must be true or false.
+    display:
+      group: basic_deploy
+      index: 7
+
+  ingress_controller:
+    type: string
+    hidden: false
+    required: false
+    allow_update: false
+    only_with: install_ingress
+    display_label: Ingress Controller
+    description: |
+      Automatic installs RKE2's default: Traefik from RKE2 1.36, NGINX on older
+      versions. Traefik needs RKE2 1.36. NGINX is deprecated, and RKE2 1.37
+      removes it. Ingresses that name the class nginx need NGINX.
+    default: Automatic
+    constraints:
+      - valid_values:
+        - "Automatic"
+        - "Traefik"
+        - "NGINX"
+        error_message: Must be Automatic, Traefik, or NGINX.
     display:
       group: basic_deploy
       index: 7
@@ -475,8 +498,8 @@ inputs:
     description: |
       Set to true to download and install from specified offline package. It is
       downloaded and extracted on every install, and it runs the rke2_installer.sh
-      it carries, not Script URL: save it with installer v1.3.1 and this
-      deployment's CNI.
+      it carries, not Script URL. The package holds one RKE2 version and CNI:
+      this deployment must use the same ones.
     default: false
     constraints:
       - valid_values: [true, false]
@@ -543,10 +566,10 @@ inputs:
       utility blueprint with exactly this revision (see the README). To move running
       VMs to a newer utility revision of the same major version, update the deployment
       with the new revision.
-    default: "1.2.0.0"
+    default: "1.3.0.0"
     constraints:
       - pattern: '^\S+$'
-        error_message: Enter the utility blueprint revision, for example 1.2.0.0.
+        error_message: Enter the utility blueprint revision, for example 1.3.0.0.
     display:
       group: adv_deploy
       index: 11
@@ -559,9 +582,9 @@ inputs:
     display_label: Script URL
     description: >
       URL of the RKE2 installer script (rke2_installer.sh). The default is the
-      installer release this version was tested with (v1.3.1). A GitHub release
+      installer release this version was tested with (v2.1.0). A GitHub release
       asset is checked against that release's SHA256SUMS before it runs.
-    default: "https://github.com/Chubtoad5/rke2-installer/releases/download/v1.3.1/rke2_installer.sh"
+    default: "https://github.com/Chubtoad5/rke2-installer/releases/download/v2.1.0/rke2_installer.sh"
     constraints:
       - pattern: '^https?://[^\s''"$`\\]+/rke2_installer\.sh$'
         error_message: "Enter an http(s) URL ending in /rke2_installer.sh (no quotes, spaces, $, backticks or backslashes)."

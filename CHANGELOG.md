@@ -5,6 +5,84 @@ the catalog revision to upload each entry point as (see the README): the
 multi-node blueprint (`rke2_tech_ops_multi-node.yaml`) and the standalone
 blueprint (`rke2_tech_ops.yaml`) share it.
 
+## 1.3.0.0 - 2026-12-14
+
+VMs that move between the nodes of a DDPC cluster, RKE2 1.36 with Traefik, and any
+registry password. The input and capability names of 1.2.1.0 stay the same, and
+one input is new (`ingress_controller`). Updating a 1.2.1.0 deployment to it
+changes nothing on the VMs. Includes the changes of 1.2.2.0, which was never
+released.
+
+### Both
+
+- Fixed: after a VM moved to another node, reinstalling, healing or uninstalling
+  failed ("Error reading SSH protocol banner"), because the node stored at install
+  was used. Every step that connects to a VM now looks up that VM's node first
+  (`vm_node.py`). If that fails, the stored node is used, with a warning.
+- Changed: new clusters get RKE2 `v1.36.6+rke2r1` (was `v1.34.5+rke2r1`, out of
+  support since 2026-10-27) with rke2-installer `v2.1.0`. Running clusters keep
+  their version and installer.
+- Added: `ingress_controller` (Automatic, Traefik, NGINX), shown when Install
+  Ingress Controller is on. Automatic is RKE2's own default: Traefik from 1.36,
+  NGINX before. The label "Install NGINX Ingress" is now "Install Ingress
+  Controller"; its defaults are unchanged. Off leaves neither controller, with
+  any version.
+- Changed: the form refuses RKE2 1.37 and later, which the installer doesn't
+  support yet.
+- Changed: an airgapped install stops before it changes anything when the offline
+  package holds another RKE2, Velero or monitoring version than the form, and
+  names both. A package saved with an earlier version holds RKE2 1.34.5, not this
+  version's default, and its installer would have installed that without a word.
+- Fixed: an airgapped task on the VM that saved the offline package failed with
+  "Failed to download offline binary", because the save leaves root's copy of the
+  package in the home directory.
+- Changed: an airgapped push installs Docker from the offline package first when
+  the VM has none. Installer `v2.1.0` alone stops there.
+- Changed: the registry password is checked against the installer on the VM.
+  With `v1.3.2` or later it reaches `registries.yaml` and the image push whole,
+  and only a control character, such as a newline, stops the install. With an
+  older one (an older airgapped package) the install still stops for a double
+  quote, a backslash, a space or tab, `*`, `?` or `[`, as in 1.2.1.0. A single
+  quote stays unusable: DAP's fabric plugin passes settings on an `export` line
+  that the blueprint single-quotes.
+- Changed: `stop` writes `rke2_data`, `kubelet_data` and `pvc_data` with single
+  slashes and no slash at the end before the uninstall, so a path typed as
+  `/opt//rke2/` doesn't leave RKE2's pods running.
+- Documented: the image push goes through images-pull-push `v1.2.0`, so a
+  registry username can't contain a colon or start or end with a space, and a
+  registry password that starts or ends with a space needs Docker 29.3 or later
+  on the VM. A push leaves its registry login on the VM.
+
+### Multi-node
+
+- Changed: new VMs come from `edge-cloudinit-utility-vm` 1.3.0.0, which keeps a
+  VM reachable after a move. Update a running cluster with Utility VM Blueprint
+  Revision 1.3.0.0 to give its VMs the same.
+- Added: an update that would resize a VM which moved and was never changed before
+  is refused, and no VM changes. DDPC 4.4 would remove that VM's management NIC.
+  VMs created with utility 1.3.0.0 aren't affected.
+- Changed: an additional disk's path may stay empty, which is the new default: the
+  disk then goes to the datastore of that VM's OS disk. The old default,
+  `/DataStore0`, doesn't exist on a cluster, and the install failed.
+- Added: one package with this blueprint and the utility for a single upload
+  (`tools/build_package.py`).
+
+### Standalone
+
+- Changed: the defaults for new add-on installs are the versions installer
+  `v2.1.0` is tested with: Velero `v1.18.4` with AWS plugin `v1.14.4`,
+  kube-prometheus-stack `92.22.0`, Fluent Bit `5.1.5` (chart `0.58.3`) and Helm
+  `4.0.1`.
+- Fixed, through the installer: Velero backups hold the data of local-path
+  volumes. They used to end as `PartiallyFailed`, and a restore brought the
+  volumes back empty.
+- Fixed: only a `save` deployment publishes, renames and uploads the offline
+  package. An `install` on the same VM used to take the other deployment's.
+- Changed: `velero_s3_access_key` and `velero_s3_secret_key` also refuse a key
+  in double quotes, a lone double quote, a backslash before a double quote or
+  `n`, and control characters: Velero's credentials file would read them changed
+  and every backup would fail.
+
 ## 1.2.1.0 - 2026-11-11
 
 Moves to rke2-installer `v1.3.1` and fixes what was wrong in 1.2.0.0, in both

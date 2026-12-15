@@ -12,12 +12,28 @@ Both blueprints leverage the [Fabric plugin](https://docs.getcloudify.org/latest
 
 | Release | DAP | DDPC | Version | Tested |
 |---|---|---|---|---|
+| [`1.3.0.0`](https://github.com/tme-tech-ops/rke2-tech-ops/releases/tag/1.3.0.0) | 2.1.1.3 | 4.4.0.0 | 1.3.0.0 | yes |
 | [`1.2.1.0`](https://github.com/tme-tech-ops/rke2-tech-ops/releases/tag/1.2.1.0) | 2.1.1.0 | 4.3.0.0 | 1.2.1.0 | yes |
 | [`1.2.0.0`](https://github.com/tme-tech-ops/rke2-tech-ops/releases/tag/1.2.0.0) | 2.1.1.0 | 4.3.0.0 | 1.2.0.0 | yes |
 | [`1.1.5.0`](https://github.com/tme-tech-ops/rke2-tech-ops/releases/tag/1.1.5.0) | 2.0.0.1 | 4.2.0.0 | 1.1.5.0 (branch `ddpc-4.2.0.0-snapshot`) | no |
 
-Download the zip attached to the release that matches your DAP and DDPC versions (not
-"Source code"); its notes give the blueprint name, revision and upload order.
+### Getting started
+
+Download from the [release](https://github.com/tme-tech-ops/rke2-tech-ops/releases) that
+matches your DAP and DDPC versions (not "Source code"):
+
+| You want | File | Upload |
+|---|---|---|
+| A cluster with its VMs (multi-node) | `rke2-tech-ops-multi-node-<version>-all.zip` | On the **Blueprints** page, choose **Upload** and pick the file. Name and revision are filled in. Keep them, and tick the "I understand the risks" box. The package also brings `edge-cloudinit-utility-vm`, which creates the VMs |
+| RKE2 on a VM you already have (standalone) | `rke2-tech-ops.zip` | Name `rke2-tech-ops`, revision = the version |
+
+- **A newer version later:** Upload doesn't work for a blueprint that is already in the
+  catalog. Select it, choose **More > Update**, pick the new package and type the revision.
+- **If the catalog already has the same utility revision**, it is kept and the one in the
+  package is ignored, without a message.
+- **Two separate uploads** work too: `edge-cloudinit-utility-vm.zip` from its
+  [releases](https://github.com/tme-tech-ops/edge-cloudinit-utility-vm/releases) with that
+  name and revision `1.3.0.0`, then `rke2-tech-ops-multi-node.zip`.
 
 ### RKE2 installer
 
@@ -27,33 +43,118 @@ Each version runs a fixed release of
 
 | Blueprint | Installer |
 |---|---|
+| 1.3.0.0 | [`v2.1.0`](https://github.com/Chubtoad5/rke2-installer/releases/tag/v2.1.0), checked against the release's `SHA256SUMS` |
 | 1.2.1.0 | [`v1.3.1`](https://github.com/Chubtoad5/rke2-installer/releases/tag/v1.3.1), checked against the release's `SHA256SUMS` |
 | 1.2.0.0 | commit `0e066ba`, since tagged [`v1.0.0`](https://github.com/Chubtoad5/rke2-installer/releases/tag/v1.0.0) |
 
-In airgapped mode the installer comes from the offline package instead, so it is the
-release that built the package. Save the package with installer `v1.3.1` and the
-CNI the deployment uses; the package is downloaded and extracted again on every
-install.
+What to know about installer `v2.1.0`:
 
-What to know about installer `v1.3.1`:
-
-- A server with the ingress controller (**Install Ingress**) needs `iptables`
-  on the VM, or the installer stops before it installs anything. Ubuntu cloud
+- **RKE2 versions:** up to 1.36. New clusters get `v1.36.6+rke2r1`, which the installer and
+  this blueprint are tested with. The add-on versions (Velero, monitoring) are tested on
+  1.36.6 too.
+- **Ingress:** RKE2 1.36 installs Traefik instead of NGINX. See
+  [Ingress controller](#ingress-controller). A server with an ingress controller needs
+  `iptables` on the VM, or the installer stops before it installs anything. Ubuntu cloud
   images have it; minimal images may not.
 - With CNI `none` the install completes, but the nodes stay `NotReady` until you
   install a CNI. `rke2_node_status` then reports `NotReady`.
-- The registry password can't contain a double quote, a backslash, a space or
-  tab, `*`, `?` or `[`. The installer writes it into `registries.yaml` unescaped
-  and passes it to its image push unquoted, so they would change it. An install
-  with such a password stops before the installer runs, and says why.
+- The installer waits up to 300 seconds for the cluster's pods. On a slow internet
+  connection the image downloads can take longer and the install fails there. Run
+  **Install** again: it continues where it stopped.
+- The registry password reaches `registries.yaml` and the image push whole,
+  whatever printable characters it holds, except a single quote (below). A
+  control character, such as a newline, stops the install before the installer
+  runs. With an installer older than `v1.3.2` on the VM (an older airgapped
+  package), the install also stops for a double quote, a backslash, a space or
+  tab, `*`, `?` or `[`, which that installer would change.
+- The image push (`install push`, `push`, Push Images) goes through
+  images-pull-push `v1.2.0`: a registry username can't contain a colon or start
+  or end with a space, and a registry password that starts or ends with a space
+  needs Docker 29.3 or later on the VM. A push leaves its registry login in
+  root's Docker settings on the VM: run `sudo docker logout <registry>` there if
+  that matters to you.
+- With CIS hardening on, Kubernetes refuses apps that run as root or need access to
+  the host, in every namespace that isn't exempt. Velero and monitoring weren't
+  tested with it.
+- Velero's S3 keys can't be wrapped in double quotes, be a lone double quote, or
+  hold a backslash before a double quote or `n`: Velero's credentials file would
+  read them changed, so the installer refuses them, and so does the form.
+- `stop` uninstalls RKE2 with the deployment's three data paths, written with single
+  slashes and no slash at the end, so `/opt//rke2/` uninstalls like `/opt/rke2`.
 
 The values in the registry and offline secrets reach the VMs single-quoted, so
 they can't contain a single quote (`'`). Text inputs are validated in the form;
 each input's description says what it accepts. Optional text inputs left blank
 get the installer's default.
 
+### Ingress controller
+
+**Install Ingress Controller** turns RKE2's built-in controller on or off, and **Ingress
+Controller** picks it:
+
+| Ingress Controller | RKE2 up to 1.35 | RKE2 1.36 |
+|---|---|---|
+| Automatic (default) | NGINX | Traefik |
+| Traefik | refused by the installer | Traefik |
+| NGINX | NGINX | NGINX (deprecated) |
+
+Traefik doesn't serve an Ingress that names the class `nginx`. For such apps choose NGINX, or
+change the app's class. RKE2 1.37 removes NGINX, so plan to change the apps.
+
+### Airgapped installs
+
+An offline package (`rke2-save.tar.gz`) holds one RKE2 version, one CNI, one version of each
+add-on, and the installer that saved it. Create it on a VM with internet access, with the
+standalone Install Task `save`. It is downloaded and extracted again on every install.
+
+- **The form must ask for what the package holds.** If the RKE2, Velero or monitoring version
+  differs, the install stops before it changes anything and names both. Save a new package, or
+  enter the package's versions in the form. A package saved with 1.2.1.0 holds RKE2
+  `v1.34.5+rke2r1`, Velero `v1.17.1` (plugin `v1.13.0`), kube-prometheus-stack `69.8.0` and
+  Fluent Bit `4.2.2` (chart `0.55.0`), unless you changed them.
+- **Pushing from the package** (Push Images to Registry) needs Docker. If the VM has none, it is
+  installed from the package first.
+- **The registry password rules are those of the package's installer.** With one older than
+  `v1.3.2` the install stops for a double quote, a backslash, a space or tab, `*`, `?` or `[`.
+
+### On a cluster
+
+A DDPC cluster can move a VM from one node to another. RKE2 keeps running, and a reinstall, Heal,
+update or uninstall finds every VM on its new node.
+
+- **VMs created with this version** stay reachable within seconds of a move. At the end of their
+  install they restart once, before RKE2 is installed: without that, DDPC 4.4 removes a VM's
+  management NIC for good when the VM is first changed after a move.
+- **Clusters created with 1.2.1.0 or earlier:** update the deployment to this version, with
+  **Utility VM Blueprint Revision** set to `1.3.0.0`. RKE2 isn't touched and the VMs don't
+  restart. A VM that has just moved can be out of reach for up to an hour, so wait until then.
+  An update started earlier retries for about 30 minutes and then fails without changing the VM:
+  run it again once the VM is reachable.
+  Resizing such a VM after it moved is refused, because it would cut the VM off for good. Agents
+  and a single control plane can be changed once **before** they move; after that they are safe.
+- **Standalone:** the VM comes from
+  [edge-cloudinit-linux](https://github.com/tme-tech-ops/edge-cloudinit-linux). Use 1.3.0.0 or
+  later, or update the VM's deployment to it.
+- **Don't move a VM while an install, update or uninstall is running**, and don't move another VM
+  onto its node either. Every node hands out its own management addresses, so the arriving VM can
+  have the same one for a few seconds. Either way the connection breaks and the run can fail.
+- **Control planes can end up on the same node.** You choose a location for each VM at install, and
+  later moves can change that. With three control planes the cluster survives the loss of one. If
+  two of them share a node and it fails, the Kubernetes API stops. Check the **VMs** page after
+  moving VMs or emptying a node, and move one back.
+- **Node outages:** a VM only restarts on another node if it's in an HA group of the cluster. The
+  blueprint can't set that, so add the VMs to an HA group in the orchestrator after the install.
+- **Disks:** `/DataStore0` can't be used on a cluster, because it became part of
+  `/Shared_DataStore`. A VM with a disk on a node's own datastore, such as `/DataStore1`, stays on
+  that node.
+
 ## Table of Contents
 
+- [Releases](#releases)
+  - [Getting started](#getting-started)
+  - [Ingress controller](#ingress-controller)
+  - [Airgapped installs](#airgapped-installs)
+  - [On a cluster](#on-a-cluster)
 - [Multi-Node Deployment](#multi-node-deployment)
   - [Overview](#multi-node-overview)
   - [Prerequisites](#multi-node-prerequisites)
@@ -110,8 +211,8 @@ The workflow performs the following steps:
 ### Multi-Node Prerequisites
 
 - A Dell NativeEdge Endpoint registered in DAP
-- The `edge-cloudinit-utility-vm` blueprint uploaded to the DAP Orchestrator with revision
-  `1.2.0.0` (the default of **Utility VM Blueprint Revision**; see the utility's README)
+- The `edge-cloudinit-utility-vm` blueprint in the catalog with revision `1.3.0.0` (the default
+  of **Utility VM Blueprint Revision**). The package brings it: see [Getting started](#getting-started)
 - An OS image secret configured in the DAP secret store (binary configuration type)
 - A VM password secret configured in the DAP secret store (password type)
 - Network connectivity between the Endpoint and the internet (or a configured offline archive / private registry)
@@ -122,14 +223,15 @@ These inputs appear in the **Basic Deployment Configuration** group.
 
 | Display Label | Input | Type | Default | Description |
 |---|---|---|---|---|
-| RKE2 Version | `rke2_version` | string | `v1.34.5+rke2r1` | RKE2 Kubernetes version to install |
+| RKE2 Version | `rke2_version` | string | `v1.36.6+rke2r1` | RKE2 Kubernetes version to install, up to 1.36 |
 | Number of Control Plane Nodes | `number_of_control_plane` | integer | `1` | Number of control-plane nodes (1 or 3) |
 | Number of Agent (Worker) Nodes | `number_of_agent_nodes` | integer | `0` | Number of agent/worker nodes (0--6) |
 | OS Image Secret | `edge_os_image_secret` | secret_key | -- | Secret containing OS image URL, credentials, and version |
 | OS Type | `os_type` | string | `UBUNTU22.04` | VM operating system type |
 | VM Username | `cp_1_vm_user_name` | string | `edgeuser` | Username for all cluster VMs |
 | VM Password | `cp_1_vm_password` | secret_key | -- | Secret containing the VM password |
-| Install NGINX Ingress | `install_ingress` | boolean | `false` | Install the RKE2 NGINX ingress controller |
+| Install Ingress Controller | `install_ingress` | boolean | `false` | Install RKE2's built-in ingress controller |
+| Ingress Controller | `ingress_controller` | string | `Automatic` | `Automatic`, `Traefik` or `NGINX`; see [Ingress controller](#ingress-controller) (shown when the one above is on) |
 | Install ServiceLB | `install_servicelb` | boolean | `false` | Install Klipper service load balancer |
 | Install Local Path Provisioner | `install_local_path_provisioner` | boolean | `false` | Install Rancher local-path-provisioner storage class |
 | Local Path Provisioner Version | `local_path_provisioner_version` | string | `v0.0.32` | Version (shown when provisioner is enabled) |
@@ -160,8 +262,8 @@ These inputs appear in the **Advanced Deployment Configuration** group.
 | Offline Binary Configuration Secret | `offline_binary_secret` | secret_key | -- | Offline archive binary secret (shown when offline mode is enabled) |
 | Enable CIS Hardening | `enable_cis` | boolean | `false` | Enable CIS Kubernetes hardening profile |
 | Utility VM Blueprint Name | `utility_blueprint_id` | string | `edge-cloudinit-utility-vm` | Name of the uploaded edge-cloudinit utility VM blueprint |
-| Utility VM Blueprint Revision | `utility_blueprint_revision` | string | `1.2.0.0` | Revision of the utility blueprint the VMs are created from; upload the utility with exactly this revision |
-| Script URL | `script_url` | string | *(installer `v1.3.1`)* | URL of the `rke2_installer.sh` script; the default is the installer release this version was tested with, checked against its `SHA256SUMS` |
+| Utility VM Blueprint Revision | `utility_blueprint_revision` | string | `1.3.0.0` | Revision of the utility blueprint the VMs are created from; upload the utility with exactly this revision |
+| Script URL | `script_url` | string | *(installer `v2.1.0`)* | URL of the `rke2_installer.sh` script; the default is the installer release this version was tested with, checked against its `SHA256SUMS` |
 | Log Output to hide | `hide_log_output` | list | `["stdout"]` | Log output to suppress: `stdout`, `stderr`, or `both` |
 | Debug Logging | `debug` | integer | `1` | 1 shows the installer's full output; 0 shows only the output of a failed step |
 | Service Account Namespace | `sa_namespace` | string | `kube-system` | Namespace for the DAP service account and bearer token |
@@ -201,7 +303,7 @@ Common per-node inputs include:
 |---|---|---|---|
 | VM Name | `<prefix>_vm_name` / `<prefix>_name` | string | VM display name |
 | Hostname | `<prefix>_hostname` | string | VM hostname (alphanumeric and hyphens, max 63 chars) |
-| DataStore Path | `<prefix>_disk_wrapper` | string | Datastore path on the Endpoint (e.g. `/DataStore0`) |
+| DataStore Path | `<prefix>_disk_wrapper` | string | Datastore path on the Endpoint (e.g. `/DataStore0`, or `/Shared_DataStore` on a cluster) |
 | Virtual Network Segment | `<prefix>_vnic_0_segment_name` | string | Primary NIC virtual network segment |
 | Use DHCP | `<prefix>_use_dhcp` | boolean | Use DHCP for the primary NIC |
 | Static IP (CIDR) | `<prefix>_static_ip` | string | Static IP in CIDR notation (when DHCP is disabled) |
@@ -210,7 +312,7 @@ Common per-node inputs include:
 | Use DNS | `<prefix>_use_dns` | boolean | Configure DNS servers (when DHCP is disabled) |
 | DNS Servers | `<prefix>_dns` | list | DNS server IP addresses |
 | Add Disks | `<prefix>_add_disks` | boolean | Add additional virtual disks |
-| Additional Virtual Disks | `<prefix>_additional_disks` | list | Additional disk definitions |
+| Additional Virtual Disks | `<prefix>_additional_disks` | list | Additional disk definitions. A disk with an empty **Disk Path** goes to the datastore of the VM's OS disk |
 | Add Network Interfaces | `<prefix>_add_nics` | boolean | Add additional network interfaces |
 | Additional Network Interfaces | `<prefix>_vm_add_nics` | list | Additional NIC definitions |
 | Enable Device Passthrough | `<prefix>_use_passthrough` | boolean | Enable device passthrough |
@@ -302,9 +404,9 @@ and device passthrough. Changing those needs a new deployment (RKE2 upgrades
 and scaling are planned).
 
 - **Keep "Run automatic reinstall" unchecked.** The refusals above leave the VMs
-  as they are, but if the Endpoint refuses some other change, automatic
-  reinstall makes the orchestrator delete and recreate that VM instead of
-  failing the update.
+  as they are, but with automatic reinstall any failed step of the update, even
+  a passing error on the orchestrator, makes it delete and recreate that VM
+  instead of failing the update. A recreated VM is a new, empty cluster node.
 - **Reinstalling an install node keeps the cluster.** A reinstall list, Heal or
   automatic reinstall of `install_app`, `install_cp` or `install_ag` keeps RKE2
   and its data: the installer runs again on that VM, finds RKE2 installed with
@@ -312,14 +414,17 @@ and scaling are planned).
   scaling a node away) removes RKE2, with the cluster's data paths. A Heal runs
   an install node only with **Force reinstall** ticked: without it, DAP's Heal
   skips them, because they have no status check.
-- **Updating a 1.2.0.0 deployment to 1.2.1.0** changes nothing on the VMs: they
-  keep the installer copy they were installed with (`v1.0.0`), and the
-  deployment keeps the Script URL it was installed with. A reinstall of an
-  install node then runs that `v1.0.0` copy.
+- **Updating a 1.2.0.0 or 1.2.1.0 deployment to 1.3.0.0** leaves RKE2 as it is: the
+  cluster keeps its version, and the VMs keep the installer copy they were
+  installed with. Set **Utility VM Blueprint Revision** to `1.3.0.0` in the same
+  update: see [On a cluster](#on-a-cluster).
+- **A resize is refused for a VM that moved and was never changed** ("These VMs moved
+  to another node ..."), and no VM changes. It only concerns VMs created before
+  1.3.0.0: see [On a cluster](#on-a-cluster).
 - **After a refused or failed update**, the deployment keeps the new input
   values. Run another update with the values the VMs really have.
-- **Deployments created with 1.0.x** move to this version with an update to
-  revision 1.2.0.0, after `edge-cloudinit-utility-vm` 1.2.0.0 is uploaded. The
+- **Deployments created with 1.0.x** move to this version with an update, after
+  `edge-cloudinit-utility-vm` 1.3.0.0 is uploaded. The
   VMs aren't recreated. On such a cluster with three control planes, CP1 has no
   record of its install-time size, so a later Control Plane Profile change
   reaches CP1 alone (the update is still refused and CP2-3 keep their sizes);
@@ -369,13 +474,14 @@ These inputs appear in the **RKE2 Cluster Configuration** group.
 
 | Display Label | Input | Type | Default | Description |
 |---|---|---|---|---|
-| RKE2 Version | `rke2_version` | string | `v1.34.5+rke2r1` | RKE2 Kubernetes version to install |
+| RKE2 Version | `rke2_version` | string | `v1.36.6+rke2r1` | RKE2 Kubernetes version to install, up to 1.36 |
 | CNI Plugin | `cni_type` | string | `canal` | CNI plugin: `calico`, `canal`, `cilium`, or `none` |
 | Enable CIS Hardening | `enable_cis` | boolean | `false` | Enable CIS Kubernetes hardening profile |
 | Cluster CIDR | `cluster_cidr` | string | `10.42.0.0/16` | Pod network CIDR range |
 | Service CIDR | `service_cidr` | string | `10.43.0.0/16` | Service network CIDR range |
 | Max Pods Per Node | `max_pods` | integer | `110` | Maximum pods per node |
-| Install NGINX Ingress | `install_ingress` | boolean | `true` | Install the RKE2 NGINX ingress controller |
+| Install Ingress Controller | `install_ingress` | boolean | `true` | Install RKE2's built-in ingress controller |
+| Ingress Controller | `ingress_controller` | string | `Automatic` | `Automatic`, `Traefik` or `NGINX`; see [Ingress controller](#ingress-controller) (shown when the one above is on) |
 | Install ServiceLB | `install_servicelb` | boolean | `true` | Install Klipper service load balancer |
 | Install Local Path Provisioner | `install_local_path_provisioner` | boolean | `true` | Install Rancher local-path-provisioner storage class |
 | Local Path Provisioner Version | `local_path_provisioner_version` | string | `v0.0.32` | Local-path-provisioner version |
@@ -392,11 +498,11 @@ These inputs appear in the **Velero Backup Configuration** group. Velero provide
 
 | Display Label | Input | Type | Default | Description |
 |---|---|---|---|---|
-| Velero Version | `velero_version` | string | `v1.17.1` | Velero CLI/server version |
-| Velero AWS Plugin Version | `velero_aws_plugin_version` | string | `v1.13.0` | Velero AWS S3-compatible plugin version |
+| Velero Version | `velero_version` | string | `v1.18.4` | Velero CLI/server version |
+| Velero AWS Plugin Version | `velero_aws_plugin_version` | string | `v1.14.4` | Velero AWS S3-compatible plugin version |
 | Velero S3 Endpoint URL | `velero_s3_url` | string | `""` | S3 endpoint URL (e.g. `https://s3.example.com:8333`) |
-| Velero S3 Access Key | `velero_s3_access_key` | string | `""` | S3 access key |
-| Velero S3 Secret Key | `velero_s3_secret_key` | string | `""` | S3 secret key |
+| Velero S3 Access Key | `velero_s3_access_key` | string | `""` | S3 access key. No single quotes, spaces or control characters, no double quotes around it, and no backslash before a double quote or `n` |
+| Velero S3 Secret Key | `velero_s3_secret_key` | string | `""` | S3 secret key. The same rules as the access key |
 | Velero S3 Bucket | `velero_bucket` | string | `velero` | S3 bucket name |
 | Velero Backup Namespaces | `velero_backup_namespaces` | string | `default` | Comma-separated namespaces to back up |
 | Velero Backup Schedule | `velero_backup_schedule` | string | `0 2 * * *` | Cron schedule for daily backups |
@@ -415,17 +521,21 @@ These inputs appear in the **Monitoring Configuration** group. The monitoring st
 | Loki Port | `monitoring_loki_port` | integer | `3100` | Loki HTTP port on the monitoring host |
 | Prometheus Port | `monitoring_prometheus_port` | integer | `9090` | Prometheus remote-write receiver port |
 | Cluster Name | `cluster_name` | string | `edge-lab` | Label applied to metrics/logs for cluster identification |
-| Kube Prometheus Stack Version | `kube_prometheus_stack_version` | string | `69.8.0` | kube-prometheus-stack Helm chart version |
-| Fluent Bit Chart Version | `fluent_bit_chart_version` | string | `0.55.0` | Fluent Bit Helm chart version |
-| Fluent Bit Version | `fluent_bit_version` | string | `4.2.2` | Fluent Bit application/image version |
-| Helm Version | `helm_version` | string | `3.12.0` | Helm version to install if not present |
+| Kube Prometheus Stack Version | `kube_prometheus_stack_version` | string | `92.22.0` | kube-prometheus-stack Helm chart version |
+| Fluent Bit Chart Version | `fluent_bit_chart_version` | string | `0.58.3` | Fluent Bit Helm chart version |
+| Fluent Bit Version | `fluent_bit_version` | string | `5.1.5` | Fluent Bit application/image version |
+| Helm Version | `helm_version` | string | `4.0.1` | Helm version to install if not present |
 | Prometheus Retention | `prometheus_retention` | string | `48h` | In-cluster Prometheus data retention |
 | Prometheus Storage Size | `prometheus_storage_size` | string | `50Gi` | PVC size for in-cluster Prometheus |
-| Prometheus Storage Class | `prometheus_storage_class` | string | `longhorn` | StorageClass for Prometheus PVCs |
+| Prometheus Storage Class | `prometheus_storage_class` | string | `longhorn` | StorageClass for Prometheus PVCs. Without Longhorn, use `local-path` |
 | Monitor Exclude Namespaces | `monitor_exclude_ns` | string | *(see default)* | Space-separated namespaces to skip during ServiceMonitor discovery |
 | Monitor Port Names | `monitor_port_names` | string | *(see default)* | Space-separated port names treated as Prometheus metrics endpoints |
 | Monitor Configs Directory | `monitor_configs_dir` | string | `""` | Optional directory of additional ServiceMonitor YAML files |
 | Push/Save Monitoring Images | `push_save_monitoring` | boolean | `true` | Include monitoring images in push/save operations |
+
+**Sizing:** the monitoring stack needs room on one node: Prometheus alone asks for 500m CPU
+and 1 GiB of memory. On a one-VM cluster with 2 vCPUs it stays `Pending` and the task fails
+after about five minutes; 4 vCPUs and 8 GB are enough.
 
 ### Environment Configuration Inputs
 
@@ -437,7 +547,7 @@ These inputs appear in the **Environment Configuration** group.
 | Join Mode | `join_mode` | string | `""` | Join type: `server` or `agent` (required for `join` task) |
 | Join Server FQDN/IP | `join_server` | string | `""` | FQDN or IP of the RKE2 server to join |
 | Join Token | `join_token` | string | `""` | Cluster join token from the RKE2 server |
-| Script URL | `script_url` | string | *(installer `v1.3.1`)* | URL of the `rke2_installer.sh` script; the default is the installer release this version was tested with, checked against its `SHA256SUMS` |
+| Script URL | `script_url` | string | *(installer `v2.1.0`)* | URL of the `rke2_installer.sh` script; the default is the installer release this version was tested with, checked against its `SHA256SUMS` |
 | Airgapped Mode | `offline_mode` | boolean | `false` | Enable air-gapped installation |
 | Offline Binary Configuration Secret | `offline_binary_secret` | secret_key | -- | Offline archive secret (shown when offline mode is enabled) |
 | Registry Authentication Secret | `registry_secret` | secret_key | -- | Registry authentication secret |
@@ -462,9 +572,25 @@ The `run_arg` input controls which operation the standalone blueprint performs:
 | `push` | Push images to a private registry. Requires registry inputs. |
 | `join` | Join an existing cluster. Requires `join_mode`, `join_server`, and `join_token`. |
 
+In Airgapped Mode the form hides Install Task, and the deployment installs RKE2 from the
+offline package (`install`).
+
 TLS SAN goes to the installer with `install`, `install push` and `join` as a
 server, and Registry URL with `install`, `install push`, `push` and `join`: the
 installer refuses them with the other tasks.
+
+**Joining an existing cluster:** enter the RKE2 version the cluster runs. With a newer one the
+installer stops and names the cluster's version. The new node must also use the cluster's CNI.
+Join servers so the cluster has one or three of them: uninstalling one of two servers stops
+the other one's Kubernetes API, because etcd keeps no quorum with one of two members.
+
+**Velero backups:** on a cluster without Longhorn, Velero copies the volumes' files.
+
+- Volumes that were created with installer `v2.0.0` or older aren't in the backup. `install velero`
+  names them. To include one, create the volume again and copy its data.
+- Back up by hand from the schedule: `velero backup create <name> --from-schedule daily-full-backup`.
+  A plain `velero backup create` leaves out the volumes' files.
+- Restored pods stay `Pending` until a node has room for them.
 
 ### Standalone Deployment Outputs
 
@@ -500,15 +626,18 @@ example `install velero` with new Velero settings).
   Heal doesn't uninstall RKE2 again. A Heal runs `install_app` only with
   **Force reinstall** ticked: without it, DAP's Heal skips `install_app`, which
   has no status check.
-- **Updating a 1.2.0.0 deployment to 1.2.1.0** changes nothing on the VM, and
-  the deployment keeps the Script URL it was installed with.
+- **Updating a 1.2.0.0 or 1.2.1.0 deployment to 1.3.0.0** changes nothing on
+  the VM, and the deployment keeps the Script URL it was installed with, so the
+  VM keeps its installer.
 - **Several deployments on one VM** (an `install` and then `install velero`, for
   example) share `~/rke2_installer.sh`. The newest deployment's installer
   replaces it, and the older deployment's uninstall or reinstall then runs that
-  one: on a VM that 1.2.0.0 installed, a 1.2.1.0 deployment brings `v1.3.1`.
+  one: on a VM that 1.2.1.0 installed, a 1.3.0.0 deployment brings `v2.1.0`.
 - To resize the VM under the cluster, update its **edge-cloudinit-linux**
   deployment with Force ticked (this deployment depends on it); RKE2 comes back
   after the VM restarts.
+
+- **On a cluster** the VM can move to another node: see [On a cluster](#on-a-cluster).
 
 ### Standalone Technical Details
 
@@ -535,7 +664,7 @@ The DAP Orchestrator supports providing inputs as a YAML or JSON file. Below are
 #### Single-Node Cluster (YAML)
 
 ```yaml
-rke2_version: "v1.34.5+rke2r1"
+rke2_version: "v1.36.6+rke2r1"
 number_of_control_plane: 1
 number_of_agent_nodes: 0
 edge_os_image_secret: my-os-image-secret
@@ -562,7 +691,7 @@ cp_1_use_dhcp: true
 
 ```json
 {
-  "rke2_version": "v1.34.5+rke2r1",
+  "rke2_version": "v1.36.6+rke2r1",
   "number_of_control_plane": 1,
   "number_of_agent_nodes": 0,
   "edge_os_image_secret": "my-os-image-secret",
@@ -589,7 +718,7 @@ cp_1_use_dhcp: true
 #### 3-Node HA Cluster with Agent Nodes (YAML)
 
 ```yaml
-rke2_version: "v1.34.5+rke2r1"
+rke2_version: "v1.36.6+rke2r1"
 number_of_control_plane: 3
 number_of_agent_nodes: 3
 edge_os_image_secret: my-os-image-secret
@@ -704,7 +833,7 @@ ag_3_dns:
 #### Multi-Node with Private Registry (YAML)
 
 ```yaml
-rke2_version: "v1.34.5+rke2r1"
+rke2_version: "v1.36.6+rke2r1"
 number_of_control_plane: 1
 number_of_agent_nodes: 0
 edge_os_image_secret: my-os-image-secret
@@ -737,7 +866,7 @@ cp_1_use_dhcp: true
 #### Multi-Node with DAP Infrastructure Registration (YAML)
 
 ```yaml
-rke2_version: "v1.34.5+rke2r1"
+rke2_version: "v1.36.6+rke2r1"
 number_of_control_plane: 1
 number_of_agent_nodes: 0
 edge_os_image_secret: my-os-image-secret
@@ -770,7 +899,7 @@ cp_1_use_dhcp: true
 #### Basic Install (YAML)
 
 ```yaml
-rke2_version: "v1.34.5+rke2r1"
+rke2_version: "v1.36.6+rke2r1"
 cni_type: canal
 run_arg: install
 install_ingress: true
@@ -784,7 +913,7 @@ debug: 1
 
 ```json
 {
-  "rke2_version": "v1.34.5+rke2r1",
+  "rke2_version": "v1.36.6+rke2r1",
   "cni_type": "canal",
   "run_arg": "install",
   "install_ingress": true,
@@ -798,7 +927,7 @@ debug: 1
 #### Install with Velero Backup (YAML)
 
 ```yaml
-rke2_version: "v1.34.5+rke2r1"
+rke2_version: "v1.36.6+rke2r1"
 cni_type: canal
 run_arg: "install velero"
 install_ingress: true
@@ -807,8 +936,8 @@ install_local_path_provisioner: true
 install_dns_utility: true
 
 # Velero S3 configuration
-velero_version: "v1.17.1"
-velero_aws_plugin_version: "v1.13.0"
+velero_version: "v1.18.4"
+velero_aws_plugin_version: "v1.14.4"
 velero_s3_url: "https://s3.example.com:8333"
 velero_s3_access_key: "my-access-key"
 velero_s3_secret_key: "my-secret-key"
@@ -821,7 +950,7 @@ velero_backup_ttl: "720h"
 #### Install with Monitoring Stack (YAML)
 
 ```yaml
-rke2_version: "v1.34.5+rke2r1"
+rke2_version: "v1.36.6+rke2r1"
 cni_type: canal
 run_arg: "install monitoring"
 install_ingress: true
@@ -859,7 +988,7 @@ control_plane_taint: true
 #### Air-Gapped Install (YAML)
 
 ```yaml
-rke2_version: "v1.34.5+rke2r1"
+rke2_version: "v1.36.6+rke2r1"
 cni_type: canal
 run_arg: install
 offline_mode: true

@@ -1,6 +1,7 @@
 #!/bin/sh
 # create for env_postcheck (standalone): checks the result of the Install Task
-# and publishes it as capabilities, then uploads the offline package if asked.
+# and publishes it as capabilities. After the save task it also publishes the offline
+# package, and uploads it if asked.
 #
 # After a task that installs RKE2 (install, install push, join) the rke2 service
 # must be active, or the check fails. A node that isn't Ready is reported, not
@@ -68,8 +69,11 @@ else
     esac
 fi
 
-# Offline package upload logic
-if [ -f ~/"${OFFLINE_PACKAGE_NAME}" ]; then
+# The offline package is this deployment's only when it saved it: another deployment on
+# the same VM may have left one in the home directory.
+if [ "$task" != save ]; then
+    OFFLINE_PACKAGE_NAME="N/A"
+elif [ -f ~/"${OFFLINE_PACKAGE_NAME}" ]; then
     log "Offline package found: ${OFFLINE_PACKAGE_NAME}"
     upload=$(printf '%s' "${UPLOAD_OFFLINE_PACKAGE:-false}" | tr '[:upper:]' '[:lower:]')
     log "Upload package: ${upload}"

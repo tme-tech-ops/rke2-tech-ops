@@ -41,10 +41,10 @@ if [ -n "$out" ]; then cp "$f" "$out"; else cat "$f"; fi
 
 # The fake installer records each argument on its own line, and some settings.
 FAKE_INSTALLER = r'''#!/bin/sh
-SCRIPT_VERSION="1.3.1"
+SCRIPT_VERSION="__VERSION__"
 : > "$STUB_DIR/args"
 for a in "$@"; do printf '%s\n' "$a" >> "$STUB_DIR/args"; done
-for n in RKE2_VERSION CLUSTER_CIDR PVC_DATA RKE2_DATA RKE2_DATA_DIR REG_PASS JOIN_TOKEN TLS_SAN RKE2_FORCE_ONLINE CLUSTER_NAME; do
+for n in RKE2_VERSION CLUSTER_CIDR PVC_DATA KUBELET_DATA RKE2_DATA RKE2_DATA_DIR REG_PASS JOIN_TOKEN TLS_SAN RKE2_FORCE_ONLINE CLUSTER_NAME INGRESS_CONTROLLER OFFLINE_MODE; do
   eval "v=\${$n-<unset>}"; printf '%s=%s\n' "$n" "$v" >> "$STUB_DIR/seen"
 done
 exit "${FAKE_RC:-0}"
@@ -64,7 +64,11 @@ class Bed:
         for name, body in STUBS.items():
             (self.bin / name).write_text(body)
             (self.bin / name).chmod(0o755)
-        (self.home / "rke2_installer.sh").write_text(FAKE_INSTALLER)
+        self.installer("2.1.0")
+
+    def installer(self, version):
+        """The fake ~/rke2_installer.sh, as the given release (its SCRIPT_VERSION line)."""
+        (self.home / "rke2_installer.sh").write_text(FAKE_INSTALLER.replace("__VERSION__", version))
         (self.home / "rke2_installer.sh").chmod(0o755)
 
     def run(self, shell, script, settings, workflow="install", active=""):
@@ -74,7 +78,7 @@ class Bed:
         copy = workdir / Path(script).name
         shutil.copy(ROOT / script, copy)
         (workdir / ("env-" + copy.name)).write_text("x")
-        for f in ("args", "seen", "log", "props"):
+        for f in ("args", "seen", "log", "props", "docker"):
             (self.dir / f).unlink(missing_ok=True)
         environ = {"PATH": f"{self.bin}:/usr/bin:/bin", "HOME": str(self.home), "STUB_DIR": str(self.dir),
                    "CTX_WORKFLOW": workflow, "ACTIVE": active}
@@ -87,6 +91,20 @@ class Bed:
         p = self.dir / name
         return p.read_text() if p.exists() else ""
 
+    def package(self, images=True, **versions):
+        """An extracted offline package: its list of versions and, unless images is False, its image archive."""
+        names = {"rke2": "RKE2 Version", "velero": "Velero Version", "velero_plugin": "Velero AWS Plugin Version",
+                 "prometheus": "Prometheus Stack Version", "chart": "Fluent Bit Chart Version", "fluent": "Fluent Bit Version"}
+        (self.home / "rke2-save-version.txt").write_text(
+            "# RKE2 Installer Save Archive\n" + "".join(f"# {names[k]}: {v}\n" for k, v in versions.items()) + "# CNI Type: canal\n")
+        tools = self.home / "rke2-install/rke2-utilities"
+        shutil.rmtree(tools, ignore_errors=True)
+        tools.mkdir(parents=True)
+        (tools / "image_pull_push.sh").write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$STUB_DIR/docker"\nexit "${DOCKER_RC:-0}"\n')
+        (tools / "image_pull_push.sh").chmod(0o755)
+        if images:
+            (tools / "container_images_20260101.tar.gz").write_text("x")
+
     def args(self):
         return self.read("args").splitlines()
 
@@ -97,10 +115,15 @@ class Bed:
         shutil.rmtree(self.dir)
 
 
-# What installer v1.3.1 passes whole: shell syntax but no quote, backslash, whitespace or glob.
+# What every installer passes whole: shell syntax but no quote, backslash, whitespace or glob.
 AWKWARD = "p@ss$HOME`id`!&;|(#:x"
-# What rke2_app.sh refuses for it (registries.yaml unescaped, the image push unquoted).
+# What rke2_app.sh refuses with installer v1.3.1 and older (registries.yaml unescaped, the image push unquoted).
+# v1.3.2 and later pass them whole (R12).
 REFUSED = ["Zq9\"x", "Zq9\\x", "Zq9 x", "Zq9\tx", "Zq9*x", "Zq9?x", "Zq9[x"]
+# v1.3.2 and later take all but the tab: a control character is refused (images-pull-push v1.2.0 refuses it too).
+WHOLE = [pw for pw in REFUSED if "\t" not in pw]
+# Spec 21's full test password without the single quote, which the plugin's export line can't carry.
+FULL = "Aa1 !\"#$%&()*+,-./:;<=>?@[\\]^_`{|}~"
 
 
 class StandaloneAppTests(unittest.TestCase):
@@ -176,10 +199,32 @@ class StandaloneAppTests(unittest.TestCase):
             self.assertEqual(self.bed.args(), ["install"])
 
     def test_registry_password_refusals(self):
+        for version in ("1.3.1", "1.0.0", ""):
+            self.bed.installer(version)
+            self.check_refusals(version)
+
+    def test_registry_password_whole_on_v132_and_later(self):
+        for version in ("1.3.2", "1.4.0", "1.10.0", "2.1.0"):
+            self.bed.installer(version)
+            for shell in SHELLS:
+                for pw in WHOLE + [FULL, " Aa1 x ", "--help"]:
+                    with self.subTest(version=version, shell=shell, pw=pw):
+                        rc = self.run_app(shell, RUN_ARG="install", REG_URL="reg.example.com:443", REG_USER="u", REG_PASS=pw)
+                        self.assertEqual(rc, 0, self.bed.read("log"))
+                        self.assertEqual(self.bed.args(), ["install", "-registry", "reg.example.com:443", "u", pw])
+                        self.assertNotIn(pw, self.bed.read("log"))
+                for pw in ("Aa1\nx", "Aa1\tx", "Aa1\x01x"):
+                    with self.subTest(version=version, shell=shell, pw=pw):
+                        rc = self.run_app(shell, RUN_ARG="install", REG_URL="reg.example.com:443", REG_USER="u", REG_PASS=pw)
+                        self.assertEqual(rc, 1)
+                        self.assertEqual(self.bed.args(), [])
+                        self.assertIn("control character", self.bed.read("log"))
+
+    def check_refusals(self, version):
         for shell in SHELLS:
             for task in ("install", "push", "join"):
                 for pw in REFUSED:
-                    with self.subTest(shell=shell, task=task, pw=pw):
+                    with self.subTest(version=version, shell=shell, task=task, pw=pw):
                         rc = self.run_app(shell, RUN_ARG=task, JOIN_MODE="agent", JOIN_SERVER="x.example.com",
                                           JOIN_TOKEN="K10", REG_URL="reg.example.com:443", REG_USER="u", REG_PASS=pw)
                         self.assertEqual(rc, 1)
@@ -207,7 +252,7 @@ class StandaloneAppTests(unittest.TestCase):
 
 class MultiNodeAppTests(unittest.TestCase):
     script = "multi-node/scripts/rke2_app.sh"
-    server_only = {"CLUSTER_CIDR": "10.42.0.0/16", "PVC_DATA": "/opt/pvc"}
+    server_only = {"CLUSTER_CIDR": "10.42.0.0/16", "PVC_DATA": "/opt/pvc", "INGRESS_CONTROLLER": "traefik"}
 
     def setUp(self):
         self.bed = Bed()
@@ -247,17 +292,37 @@ class MultiNodeAppTests(unittest.TestCase):
                     agent = settings["ROLE"] == "agent"
                     self.assertEqual(seen["CLUSTER_CIDR"] == "<unset>", agent)
                     self.assertEqual(seen["PVC_DATA"] == "<unset>", agent)
+                    self.assertEqual(seen["INGRESS_CONTROLLER"] == "<unset>", agent)
 
     def test_registry_password_refusals(self):
+        for version in ("1.3.1", ""):
+            self.bed.installer(version)
+            for shell in SHELLS:
+                for role in ("cp1", "cp", "agent"):
+                    for pw in REFUSED:
+                        with self.subTest(version=version, shell=shell, role=role, pw=pw):
+                            rc = self.bed.run(shell, self.script, {"ROLE": role, "JOIN_SERVER": "10.0.0.5",
+                                                                   "JOIN_TOKEN": "K10x", "REG_URL": "reg.example.com:443",
+                                                                   "REG_USER": "u", "REG_PASS": pw})
+                            self.assertEqual(rc, 1)
+                            self.assertEqual(self.bed.args(), [])
+
+    def test_registry_password_whole_on_v132_and_later(self):
+        self.bed.installer("2.1.0")
         for shell in SHELLS:
             for role in ("cp1", "cp", "agent"):
-                for pw in REFUSED:
+                for pw in WHOLE + [FULL]:
                     with self.subTest(shell=shell, role=role, pw=pw):
                         rc = self.bed.run(shell, self.script, {"ROLE": role, "JOIN_SERVER": "10.0.0.5",
                                                                "JOIN_TOKEN": "K10x", "REG_URL": "reg.example.com:443",
                                                                "REG_USER": "u", "REG_PASS": pw})
-                        self.assertEqual(rc, 1)
-                        self.assertEqual(self.bed.args(), [])
+                        self.assertEqual(rc, 0, self.bed.read("log"))
+                        self.assertEqual(self.bed.args()[-4:], ["-registry", "reg.example.com:443", "u", pw])
+                        self.assertNotIn(pw, self.bed.read("log"))
+                rc = self.bed.run(shell, self.script, {"ROLE": role, "JOIN_SERVER": "10.0.0.5", "JOIN_TOKEN": "K10x",
+                                                       "REG_URL": "reg.example.com:443", "REG_USER": "u",
+                                                       "REG_PASS": "Aa1\nx"})
+                self.assertEqual(rc, 1)
 
     def test_token_check(self):
         for shell in SHELLS:
@@ -271,6 +336,160 @@ class MultiNodeAppTests(unittest.TestCase):
     def test_unknown_role(self):
         for shell in SHELLS:
             self.assertEqual(self.bed.run(shell, self.script, {}), 1)
+
+
+class OfflinePackageTests(unittest.TestCase):
+    """The versions in the offline package, and Docker for an airgapped push."""
+    reg = {"REG_URL": "reg.example.com:443", "REG_USER": "admin", "REG_PASS": "pw"}
+    new = {"RKE2_VERSION": "v1.36.6+rke2r1", "VELERO_VERSION": "v1.18.4", "VELERO_AWS_PLUGIN_VERSION": "v1.14.4",
+           "KUBE_PROMETHEUS_STACK_VERSION": "92.22.0", "FLUENT_BIT_CHART_VERSION": "0.58.3", "FLUENT_BIT_VERSION": "5.1.5"}
+    old_package = {"rke2": "v1.34.5+rke2r1", "velero": "v1.17.1", "velero_plugin": "v1.13.0", "prometheus": "69.8.0",
+                   "chart": "0.55.0", "fluent": "4.2.2"}
+    new_package = dict(zip(old_package, new.values()))
+    standalone, multi = StandaloneAppTests.script, MultiNodeAppTests.script
+    join = {"JOIN_SERVER": "10.0.0.5", "JOIN_TOKEN": "K10abc::server:def"}
+
+    def setUp(self):
+        self.bed = Bed()
+        # Docker is on the machine that runs the tests, so the scripts get a PATH without it.
+        for tool in ("cat", "rm", "dirname", "basename", "tr", "sed", "head", "sort", "ls", "env", "sh", "bash"):
+            (self.bed.bin / tool).exists() or os.symlink(shutil.which(tool), self.bed.bin / tool)
+
+    def tearDown(self):
+        self.bed.close()
+
+    def run_app(self, shell, script, **settings):
+        return self.bed.run(shutil.which(shell), script, {"PATH": str(self.bed.bin), "OFFLINE_MODE": "True", **self.new, **settings})
+
+    def test_old_package_is_refused(self):
+        self.bed.installer("1.3.1")
+        self.bed.package(**self.old_package)
+        cases = [(self.standalone, {"RUN_ARG": "install"}, ["RKE2 Version: the package has v1.34.5+rke2r1, the form says v1.36.6+rke2r1"]),
+                 (self.standalone, {"RUN_ARG": "install", **self.reg}, ["v1.34.5+rke2r1"]),
+                 (self.standalone, {"RUN_ARG": "push", **self.reg}, ["v1.34.5+rke2r1"]),
+                 (self.standalone, {"RUN_ARG": "join", "JOIN_MODE": "agent", **self.join}, ["v1.34.5+rke2r1"]),
+                 (self.standalone, {"RUN_ARG": "install velero"}, ["Velero Version: the package has v1.17.1", "v1.13.0"]),
+                 (self.standalone, {"RUN_ARG": "install monitoring"}, ["69.8.0", "0.55.0", "Fluent Bit Version: the package has 4.2.2"]),
+                 (self.multi, {"ROLE": "cp1"}, ["v1.34.5+rke2r1"]), (self.multi, {"ROLE": "cp1", "PUSH_IMAGES": "true", **self.reg}, ["v1.34.5+rke2r1"]),
+                 (self.multi, {"ROLE": "cp", **self.join}, ["v1.34.5+rke2r1"]), (self.multi, {"ROLE": "agent", **self.join}, ["v1.34.5+rke2r1"])]
+        for shell in SHELLS:
+            for script, settings, named in cases:
+                with self.subTest(shell=shell, script=script, settings=settings):
+                    self.assertEqual(self.run_app(shell, script, **settings), 1)
+                    self.assertEqual([], self.bed.args())
+                    self.assertEqual("", self.bed.read("docker"))
+                    for text in named:
+                        self.assertIn(text, self.bed.read("log"))
+
+    def test_matching_package_runs(self):
+        for version, package, form in (("2.1.0", self.new_package, {}),
+                                       ("1.3.1", self.old_package, dict(zip(self.new, self.old_package.values())))):
+            self.bed.installer(version)
+            self.bed.package(**package)
+            for shell in SHELLS:
+                for script, settings in ((self.standalone, {"RUN_ARG": "install"}), (self.standalone, {"RUN_ARG": "install velero"}),
+                                         (self.standalone, {"RUN_ARG": "install monitoring"}), (self.multi, {"ROLE": "cp1"}),
+                                         (self.multi, {"ROLE": "agent", **self.join})):
+                    with self.subTest(shell=shell, version=version, settings=settings):
+                        self.assertEqual(self.run_app(shell, script, **{**form, **settings}), 0, self.bed.read("log"))
+                        self.assertEqual("<unset>", self.bed.seen()["OFFLINE_MODE"])
+                        self.assertEqual("", self.bed.read("docker"))
+
+    def test_only_the_tasks_own_versions_count(self):
+        self.bed.package(**{**self.new_package, "velero": "v1.17.1", "fluent": "4.2.2"})
+        for shell in SHELLS:
+            self.assertEqual(self.run_app(shell, self.standalone, RUN_ARG="install"), 0, self.bed.read("log"))
+
+    def test_empty_version_and_online_are_not_compared(self):
+        self.bed.package(**self.old_package)
+        for shell in SHELLS:
+            self.assertEqual(self.run_app(shell, self.standalone, RUN_ARG="install velero", VELERO_VERSION="None",
+                                          VELERO_AWS_PLUGIN_VERSION=""), 0, self.bed.read("log"))
+            # An online deployment ignores a list another deployment left.
+            self.assertEqual(self.run_app(shell, self.standalone, RUN_ARG="install", OFFLINE_MODE="False"), 0)
+            self.assertEqual(self.run_app(shell, self.multi, ROLE="cp1", OFFLINE_MODE="False"), 0)
+
+    push = [(StandaloneAppTests.script, {"RUN_ARG": "push"}), (StandaloneAppTests.script, {"RUN_ARG": "install push"}),
+            (MultiNodeAppTests.script, {"ROLE": "cp1", "PUSH_IMAGES": "true"})]
+
+    def test_push_installs_docker_first(self):
+        self.bed.package(**self.new_package)
+        for shell in SHELLS:
+            for script, settings in self.push:
+                with self.subTest(shell=shell, settings=settings):
+                    self.assertEqual(self.run_app(shell, script, **settings, **self.reg), 0, self.bed.read("log"))
+                    self.assertEqual(["docker", "-f", "rke2-install/rke2-utilities/container_images_20260101.tar.gz"],
+                                     self.bed.read("docker").splitlines())
+                    self.assertIn("push", self.bed.args())
+
+    def test_docker_isnt_touched_when_it_is_there_or_not_needed(self):
+        self.bed.package(**self.new_package)
+        for shell in SHELLS:
+            # No push, a push online, and an installer that pushes in the old order.
+            self.assertEqual(self.run_app(shell, self.multi, ROLE="cp1", PUSH_IMAGES="false", **self.reg), 0)
+            self.assertEqual("", self.bed.read("docker"))
+            self.assertEqual(self.run_app(shell, self.multi, ROLE="cp1", PUSH_IMAGES="true", OFFLINE_MODE="False", **self.reg), 0)
+            self.assertEqual("", self.bed.read("docker"))
+            self.bed.installer("2.0.0")
+            self.assertEqual(self.run_app(shell, self.multi, ROLE="cp1", PUSH_IMAGES="true", **self.reg), 0)
+            self.assertEqual("", self.bed.read("docker"))
+            self.bed.installer("2.1.0")
+            docker = self.bed.bin / "docker"
+            docker.write_text("#!/bin/sh\n")
+            docker.chmod(0o755)
+            self.assertEqual(self.run_app(shell, self.multi, ROLE="cp1", PUSH_IMAGES="true", **self.reg), 0)
+            self.assertEqual("", self.bed.read("docker"))
+            docker.unlink()
+
+    def test_docker_failures_stop_the_install(self):
+        for shell in SHELLS:
+            for script, settings in self.push:
+                with self.subTest(shell=shell, settings=settings):
+                    self.bed.package(**self.new_package)
+                    self.assertEqual(self.run_app(shell, script, **settings, **self.reg, DOCKER_RC="1"), 1)
+                    self.assertEqual([], self.bed.args())
+                    self.bed.package(images=False, **self.new_package)
+                    self.assertEqual(self.run_app(shell, script, **settings, **self.reg), 1)
+                    self.assertEqual([], self.bed.args())
+                    self.assertIn("no Docker packages", self.bed.read("log"))
+
+
+class SavePackageTests(unittest.TestCase):
+    """Only a save deployment publishes and uploads the offline package in the home directory."""
+    script = "tech-ops/scripts/env_postcheck.sh"
+    upload = {"UPLOAD_OFFLINE_PACKAGE": "True", "UPLOAD_BASE_URL": "http://files.example.com/",
+              "UPLOAD_OFFLINE_PACKAGE_USER": "u", "UPLOAD_OFFLINE_PACKAGE_PASSWORD": "p"}
+
+    def setUp(self):
+        self.bed = Bed()
+        self.package = self.bed.home / "rke2-save.tar.gz"
+
+    def tearDown(self):
+        self.bed.close()
+
+    def props(self):
+        return dict(line.split("=", 1) for line in self.bed.read("props").splitlines())
+
+    def test_other_tasks_leave_it_alone(self):
+        self.package.write_text("another deployment's")
+        for shell in SHELLS:
+            for task in ("install", "install push", "join", "install velero", "install monitoring", "push", "uninstall"):
+                with self.subTest(shell=shell, task=task):
+                    self.assertEqual(self.bed.run(shell, self.script, {"RUN_ARG": task, **self.upload}, active="rke2-agent"), 0)
+                    self.assertTrue(self.package.exists())
+                    props = self.props()
+                    self.assertEqual("N/A", props["capabilities.offline_package_name"])
+                    self.assertEqual("false", props["capabilities.offline_package_uploaded"])
+
+    def test_save(self):
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                self.package.write_text("mine")
+                self.assertEqual(self.bed.run(shell, self.script, {"RUN_ARG": "save"}), 0)
+                self.assertEqual("rke2-save.tar.gz", self.props()["capabilities.offline_package_name"])
+                self.package.unlink()
+                self.assertEqual(self.bed.run(shell, self.script, {"RUN_ARG": "save"}), 0)
+                self.assertEqual("N/A", self.props()["capabilities.offline_package_name"])
 
 
 class StopTests(unittest.TestCase):
@@ -304,6 +523,24 @@ class StopTests(unittest.TestCase):
                         self.bed.run(shell, script, {"RUN_ARG": "install", "RKE2_DATA": data}, "uninstall")
                         self.assertEqual(self.bed.seen()["RKE2_DATA_DIR"], "<unset>")
 
+    def test_paths_tidied(self):
+        # /opt//rke2/ would leave the pods running: Rancher's killall matches the path as typed.
+        for shell in SHELLS:
+            for script, settings in (("tech-ops/scripts/rke2_stop.sh", {"RUN_ARG": "install"}),
+                                     ("multi-node/scripts/rke2_stop.sh", {})):
+                for typed, tidy in (("/opt//rke2/", "/opt/rke2"), ("//data///rke2", "/data/rke2"), ("/opt/rke2", "/opt/rke2"),
+                                    ("/opt/rke2/", "/opt/rke2"), ("/", "/")):
+                    with self.subTest(shell=shell, script=script, typed=typed):
+                        rc = self.bed.run(shell, script, {**settings, "RKE2_DATA": typed, "KUBELET_DATA": typed + "k/",
+                                                          "PVC_DATA": "//pvc//"}, "uninstall")
+                        self.assertEqual(rc, 0)
+                        seen = self.bed.seen()
+                        self.assertEqual(seen["RKE2_DATA"], tidy)
+                        self.assertEqual(seen["RKE2_DATA_DIR"], tidy)
+                        self.assertEqual(seen["PVC_DATA"], "/pvc")
+                        self.assertNotIn("//", seen["KUBELET_DATA"])
+                        self.assertFalse(seen["KUBELET_DATA"].endswith("/"))
+
     def test_multi_node(self):
         for shell in SHELLS:
             for workflow, expected in [("uninstall", ["uninstall"]), ("scale", ["uninstall"]), ("heal", []), ("update", [])]:
@@ -318,8 +555,8 @@ class StopTests(unittest.TestCase):
 
 
 class PrecheckTests(unittest.TestCase):
-    url = "https://github.com/Chubtoad5/rke2-installer/releases/download/v1.3.1/rke2_installer.sh"
-    body = b"#!/bin/sh\nSCRIPT_VERSION=\"1.3.1\"\n"
+    url = "https://github.com/Chubtoad5/rke2-installer/releases/download/v2.1.0/rke2_installer.sh"
+    body = b"#!/bin/sh\nSCRIPT_VERSION=\"2.1.0\"\n"
 
     def setUp(self):
         self.bed = Bed()
@@ -360,6 +597,31 @@ class PrecheckTests(unittest.TestCase):
                         self.assertEqual(self.run_precheck(shell, script), (rc, kept), self.bed.read("log"))
                         self.assertFalse(self.bed.env_file_left)
                         self.assertFalse((self.bed.home / "rke2_installer.sh.download").exists())
+
+    def test_package_over_an_earlier_save(self):
+        """The save task leaves root's package and folders in the home directory of the same VM."""
+        stage = self.bed.dir / "stage"
+        (stage / "LICENSES").mkdir(parents=True)
+        (stage / "LICENSES" / "a.txt").write_text("new")
+        (stage / "rke2_installer.sh").write_bytes(b'#!/bin/sh\nSCRIPT_VERSION="2.1.0"\n')
+        (stage / "rke2_installer.sh").chmod(0o755)
+        subprocess.run(["tar", "-czf", str(self.bed.www / "x-rke2-save.tar.gz"), "-C", str(stage), "."], check=True)
+        # A read-only folder stands in for root's; the sudo stand-in makes it writable, as chown does.
+        (self.bed.bin / "sudo").write_text('#!/bin/sh\n[ "$1 $2" = "chown -R" ] || exit 1\nchmod -R u+w "$4"\n')
+        settings = {"OFFLINE_MODE": "True", "OFFLINE_BINARY_URL": "https://files.example.com/x-rke2-save.tar.gz",
+                    "OFFLINE_BINARY_USER": "u", "OFFLINE_BINARY_PASSWORD": "p"}
+        for script in ("tech-ops/scripts/env_precheck.sh", "multi-node/scripts/env_precheck.sh"):
+            for shell in SHELLS:
+                with self.subTest(script=script, shell=shell):
+                    (self.bed.home / "x-rke2-save.tar.gz").unlink(missing_ok=True)
+                    shutil.rmtree(self.bed.home / "LICENSES", ignore_errors=True)
+                    (self.bed.home / "x-rke2-save.tar.gz").write_text("old")
+                    (self.bed.home / "x-rke2-save.tar.gz").chmod(0o444)
+                    (self.bed.home / "LICENSES").mkdir()
+                    (self.bed.home / "LICENSES" / "a.txt").write_text("old")
+                    (self.bed.home / "LICENSES").chmod(0o555)
+                    self.assertEqual(self.bed.run(shell, script, settings), 0, self.bed.read("log"))
+                    self.assertEqual((self.bed.home / "LICENSES" / "a.txt").read_text(), "new")
 
     def test_not_a_release_asset(self):
         self.serve(self.body)

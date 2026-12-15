@@ -198,13 +198,14 @@ def build_netplan_yaml(vm_config, add_nics, mgmt_interface):
     return base64.b64encode(netplan_yaml.encode('utf-8')).decode('utf-8')
 
 
-def build_additional_disks(add_disks):
-    """Build additional_disks list for NativeEdgeVM node."""
+def build_additional_disks(add_disks, os_disk_datastore):
+    """Build additional_disks list for NativeEdgeVM node. A disk without a path
+    goes in the OS disk's datastore."""
     disks = []
     for d in add_disks:
         disks.append({
             'name': d['name'],
-            'disk': d['disk'],
+            'disk': d.get('disk') or os_disk_datastore,
             'storage': d['storage'],
             'storage_unit': d.get('storage_unit', 'GB')
         })
@@ -365,7 +366,7 @@ if __name__ == "__main__":
 
     # Build additional disks
     ctx.instance.runtime_properties['additional_disks'] = \
-        build_additional_disks(my_add_disks)
+        build_additional_disks(my_add_disks, disk)
 
     # Set passthrough device lists
     ctx.instance.runtime_properties['usb'] = usb

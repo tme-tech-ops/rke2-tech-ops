@@ -563,9 +563,12 @@ data_types:
           display_name: Name
       disk:
         type: string
-        required: true
-        default: '/DataStore0'
-        description: The /DataStore path where the virtual disk will be created.
+        required: false
+        default: ''
+        description: >
+          Datastore path where the virtual disk will be created, for example
+          /Shared_DataStore on a cluster. Leave it empty to use the same
+          datastore as the VM's OS disk.
         display:
           index: 2
           display_name: Disk Path

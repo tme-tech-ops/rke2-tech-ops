@@ -21,6 +21,14 @@ if [ "$offline_mode" = "true" ]; then
         fail "OFFLINE_BINARY_URL, OFFLINE_BINARY_USER, or OFFLINE_BINARY_PASSWORD is missing."
     fi
     archive="$HOME/$(basename "$OFFLINE_BINARY_URL")"
+    # A save on this VM ran as root and leaves its package, LICENSES and rke2-install
+    # in the home directory, where this user can't overwrite them.
+    rm -f "$archive"
+    for kept in LICENSES rke2-install; do
+        if [ -d "$HOME/$kept" ]; then
+            sudo chown -R "$(id -u)" "$HOME/$kept" || fail "Failed to take over ${HOME}/${kept}."
+        fi
+    done
     log "Downloading offline binary..."
     curl -skfLu "${OFFLINE_BINARY_USER}:${OFFLINE_BINARY_PASSWORD}" "$OFFLINE_BINARY_URL" -o "$archive" \
         || fail "Failed to download offline binary."

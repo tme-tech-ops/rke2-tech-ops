@@ -10,11 +10,11 @@ SCRIPT = ROOT / "multi-node/scripts/update_checks.py"
 def load(names):
     """The named functions and constants from update_checks.py, without its dell imports."""
     tree = ast.parse(SCRIPT.read_text())
-    body = ast.parse("import re").body
+    body = ast.parse("import os, re").body
     body += [node for node in tree.body
              if (isinstance(node, ast.FunctionDef) and node.name in names)
              or (isinstance(node, ast.Assign)
-                 and any(getattr(t, "id", None) in ("UNITS", "END_STATES") for t in node.targets))]
+                 and any(getattr(t, "id", None) in ("UNITS", "END_STATES", "VMS_URL", "GATEWAY") for t in node.targets))]
     namespace = {}
     exec(compile(ast.Module(body=body, type_ignores=[]), SCRIPT, "exec"), namespace)
     return namespace
@@ -80,6 +80,88 @@ class ShrinksTests(unittest.TestCase):
 
     def test_vm_not_requested_is_skipped(self):
         self.assertEqual(self.shrinks({}, {"cp1": applied()}), [])
+
+
+class VmChangesTests(unittest.TestCase):
+    names = ["vm_changes", "disk_sizes", "to_bytes"]
+    size = {"vcpus": 4, "memory": "8GB"}
+
+    def changes(self, size=size, storage="40GB", disks=(), on=True, have=None):
+        want = {"storage": storage, "add_disks": on,
+                "disks": [{"name": n, "storage": s, "storage_unit": "GB"} for n, s in disks]}
+        return load(self.names)["vm_changes"](want, size, have or applied())
+
+    def test_unchanged(self):
+        self.assertFalse(self.changes())
+        self.assertFalse(self.changes(disks=[("d1", 5)], have=applied(disks=[("d1", 5)])))
+
+    def test_each_setting(self):
+        self.assertTrue(self.changes(size={"vcpus": 6, "memory": "8GB"}))
+        self.assertTrue(self.changes(size={"vcpus": 4, "memory": "16GB"}))
+        self.assertTrue(self.changes(storage="50GB"))
+        self.assertTrue(self.changes(disks=[("d1", 5)]))
+
+    def test_a_vm_that_keeps_its_sizes_only_counts_disks(self):
+        self.assertFalse(self.changes(size=None, storage="50GB"))
+        self.assertTrue(self.changes(size=None, disks=[("d1", 5)]))
+
+    def test_disks_that_are_switched_off_do_not_count(self):
+        self.assertFalse(self.changes(disks=[("d1", 5)], on=False))
+
+
+class Row:
+    def __init__(self, **props):
+        self.runtime_properties = props
+
+
+class MgmtNicRisksTests(unittest.TestCase):
+    """Which VMs of a cluster the update would cut off."""
+
+    def risks(self, control_planes=1, moved=("cp1", "cp2", "ag1"), kept=(), updated=(), **change):
+        fns = load(["vm_changes", "disk_sizes", "to_bytes", "mgmt_nic_risks"])
+        rows = {}
+        for name in ("cp1", "cp2", "ag1"):
+            config = {**applied(), "name": name, "location": "NODE1"}
+            rows[name] = Row(expected_configuration=config, name=name, **({"update_vm_config": {"cpu": 4}} if name in updated else {}))
+
+        class Instances:
+            def list(self, deployment_id, node_id):
+                if node_id == "vm":
+                    return [rows[deployment_id]]
+                return [Row(mgmt_nic_kept=True)] if deployment_id in kept else [Row()]
+
+        fns["moved_to"] = lambda props: "NODE2" if props["name"] in moved else None
+        fns["inputs"] = {
+            "control_planes": control_planes,
+            "cp_profile": {"vcpus": change.get("cp_vcpus", 4), "memory": "8GB", "storage": "40GB"},
+            "ag_profile": {"vcpus": change.get("ag_vcpus", 4), "memory": "8GB"},
+            "vms": [{"name": n, "role": "agent" if n[0] == "a" else "control_plane", "storage": "40GB",
+                     "add_disks": n in change.get("disk_on", ()), "disks": [{"name": "d1", "storage": 5}]}
+                    for n in ("cp1", "cp2", "ag1")]}
+        client = type("Client", (), {"node_instances": Instances()})()
+        return fns["mgmt_nic_risks"](client, list(rows)) or ""
+
+    def test_nothing_changes(self):
+        self.assertEqual("", self.risks())
+
+    def test_resized_agent_that_moved(self):
+        reason = self.risks(ag_vcpus=6)
+        self.assertIn("ag1 (created on NODE1, now on NODE2)", reason)
+        self.assertNotIn("cp1", reason)
+
+    def test_one_control_plane(self):
+        self.assertIn("cp1", self.risks(cp_vcpus=6))
+        self.assertIn("cp1", self.risks(disk_on=("cp1",)))
+
+    def test_several_control_planes_only_cp1s_disks_change(self):
+        self.assertEqual("", self.risks(control_planes=3, cp_vcpus=6))
+        self.assertEqual("", self.risks(control_planes=3, disk_on=("cp2",)))
+        self.assertIn("cp1", self.risks(control_planes=3, disk_on=("cp1",)))
+
+    def test_safe_vms(self):
+        self.assertEqual("", self.risks(ag_vcpus=6, moved=()))
+        self.assertEqual("", self.risks(ag_vcpus=6, kept=("ag1",)))
+        self.assertEqual("", self.risks(ag_vcpus=6, updated=("ag1",)))
 
 
 if __name__ == "__main__":
