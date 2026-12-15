@@ -5,7 +5,7 @@ the catalog revision to upload each entry point as (see the README): the
 multi-node blueprint (`rke2_tech_ops_multi-node.yaml`) and the standalone
 blueprint (`rke2_tech_ops.yaml`) share it.
 
-## 1.3.0.0 - unreleased
+## 1.3.0.0 - 2026-12-14
 
 VMs that move between the nodes of a DDPC cluster, RKE2 1.36 with Traefik, and any
 registry password. The input and capability names of 1.2.1.0 stay the same, and
