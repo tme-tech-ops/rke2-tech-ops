@@ -33,6 +33,9 @@ released.
   package holds another RKE2, Velero or monitoring version than the form, and
   names both. A package saved with an earlier version holds RKE2 1.34.5, not this
   version's default, and its installer would have installed that without a word.
+- Fixed: an airgapped task on the VM that saved the offline package failed with
+  "Failed to download offline binary", because the save leaves root's copy of the
+  package in the home directory.
 - Changed: an airgapped push installs Docker from the offline package first when
   the VM has none. Installer `v2.1.0` alone stops there.
 - Changed: the registry password is checked against the installer on the VM.

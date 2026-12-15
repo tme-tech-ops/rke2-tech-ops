@@ -598,6 +598,31 @@ class PrecheckTests(unittest.TestCase):
                         self.assertFalse(self.bed.env_file_left)
                         self.assertFalse((self.bed.home / "rke2_installer.sh.download").exists())
 
+    def test_package_over_an_earlier_save(self):
+        """The save task leaves root's package and folders in the home directory of the same VM."""
+        stage = self.bed.dir / "stage"
+        (stage / "LICENSES").mkdir(parents=True)
+        (stage / "LICENSES" / "a.txt").write_text("new")
+        (stage / "rke2_installer.sh").write_bytes(b'#!/bin/sh\nSCRIPT_VERSION="2.1.0"\n')
+        (stage / "rke2_installer.sh").chmod(0o755)
+        subprocess.run(["tar", "-czf", str(self.bed.www / "x-rke2-save.tar.gz"), "-C", str(stage), "."], check=True)
+        # A read-only folder stands in for root's; the sudo stand-in makes it writable, as chown does.
+        (self.bed.bin / "sudo").write_text('#!/bin/sh\n[ "$1 $2" = "chown -R" ] || exit 1\nchmod -R u+w "$4"\n')
+        settings = {"OFFLINE_MODE": "True", "OFFLINE_BINARY_URL": "https://files.example.com/x-rke2-save.tar.gz",
+                    "OFFLINE_BINARY_USER": "u", "OFFLINE_BINARY_PASSWORD": "p"}
+        for script in ("tech-ops/scripts/env_precheck.sh", "multi-node/scripts/env_precheck.sh"):
+            for shell in SHELLS:
+                with self.subTest(script=script, shell=shell):
+                    (self.bed.home / "x-rke2-save.tar.gz").unlink(missing_ok=True)
+                    shutil.rmtree(self.bed.home / "LICENSES", ignore_errors=True)
+                    (self.bed.home / "x-rke2-save.tar.gz").write_text("old")
+                    (self.bed.home / "x-rke2-save.tar.gz").chmod(0o444)
+                    (self.bed.home / "LICENSES").mkdir()
+                    (self.bed.home / "LICENSES" / "a.txt").write_text("old")
+                    (self.bed.home / "LICENSES").chmod(0o555)
+                    self.assertEqual(self.bed.run(shell, script, settings), 0, self.bed.read("log"))
+                    self.assertEqual((self.bed.home / "LICENSES" / "a.txt").read_text(), "new")
+
     def test_not_a_release_asset(self):
         self.serve(self.body)
         for shell in SHELLS:
