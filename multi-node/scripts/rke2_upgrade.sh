@@ -148,8 +148,8 @@ done
 # failed_jobs: system-upgrade-controller's jobs that ran out of retries. SUC
 # doesn't try that node again while they exist, and the node stays cordoned.
 failed_jobs() {
-    k -n system-upgrade get jobs -o jsonpath='{range .items[*]}{.metadata.name}={.status.conditions[?(@.type=="Failed")].status}{"\n"}{end}' 2>/dev/null \
-        | sed -n 's/=True$//p'
+    k -n system-upgrade get jobs -o jsonpath='{range .items[*]}{.metadata.name}={.status.conditions[?(@.type=="Failed")].status}={.metadata.labels.upgrade\.cattle\.io/plan}{"\n"}{end}' 2>/dev/null \
+        | awk -F= '$2 == "True" { print $1, $3 }'
 }
 if [ -z "$behind" ] && { [ -n "$not_ready" ] || [ -n "$cordoned" ]; } && [ -n "$(failed_jobs)" ]; then
     # Every node runs the version, but the last upgrade stopped on some of them:
@@ -213,9 +213,21 @@ if [ "$offline_mode" = "true" ] && [ "$task" = "install push" ]; then
 fi
 
 # ---------------------------------------------------------------- 5. upgrade
-for job in $(failed_jobs); do
-    k -n system-upgrade delete job "$job" >/dev/null 2>&1 && log "Deleted system-upgrade job ${job}, which had failed, so that its node is upgraded again."
-done
+# SUC doesn't make a new job for a plan whose job failed until the plan itself
+# changes, so touch the plan too (seen with SUC v0.21: the deleted job wasn't
+# made again in 25 minutes; touching the plan made it at once).
+gave_up=$(failed_jobs)
+while read -r job plan; do
+    [ -n "$job" ] || continue
+    k -n system-upgrade delete job "$job" >/dev/null 2>&1 || { warn "Couldn't delete the failed system-upgrade job ${job}."; continue; }
+    if [ -n "$plan" ] && k -n system-upgrade annotate plan "$plan" "rke2-tech-ops/retried-at=$(date +%s)" --overwrite >/dev/null 2>&1; then
+        log "Deleted system-upgrade job ${job}, which had failed, and asked for plan ${plan} again, so that its node is upgraded again."
+    else
+        warn "Deleted system-upgrade job ${job}, which had failed, but couldn't touch its plan${plan:+ ${plan}}: SUC may not upgrade its node again until the plan changes."
+    fi
+done <<EOF
+${gave_up}
+EOF
 set -- upgrade both "$target"
 shown="upgrade both ${target}"
 if [ -n "$reg_url" ]; then

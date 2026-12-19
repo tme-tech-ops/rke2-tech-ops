@@ -211,7 +211,8 @@ deployment with Install Task `install` or `install push`.
   cordoned, and the snapshot. The cluster keeps running, partly upgraded. Fix the cause and run the
   same update again: the nodes already upgraded are skipped. A node that was down for a while can be
   left on the new version but cordoned, because system-upgrade-controller gave up on it: the same
-  update deletes the failed upgrade job and redoes that node, which uncordons it. A failed update
+  update deletes the failed upgrade job and touches its plan, so system-upgrade-controller redoes
+  that node, which uncordons it. A failed update
   keeps the new input values.
 - **Automatic reinstall** can't change RKE2 during an upgrade, nor hide a failed one: a reinstalled
   install node stops with "Nothing was changed" while its version differs from the form, and a

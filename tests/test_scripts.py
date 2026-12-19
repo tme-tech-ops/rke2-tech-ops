@@ -693,8 +693,10 @@ esac
 '''
 # kubectl get nodes: $STUB_DIR/nodes.after once the fake installer ran an upgrade, nodes.before until then.
 KUBECTL_STUB = r'''#!/bin/sh
-# system-upgrade jobs: $STUB_DIR/jobs (name=Failed status lines); a delete is noted in $STUB_DIR/deleted.
+# system-upgrade jobs: $STUB_DIR/jobs (name=Failed status=plan lines); a delete is noted in $STUB_DIR/deleted,
+# a plan touched in $STUB_DIR/touched.
 case " $* " in
+  *" annotate plan "*) echo "$*" >> "$STUB_DIR/touched"; exit 0 ;;
   *" delete job "*) echo "$*" >> "$STUB_DIR/deleted"; : > "$STUB_DIR/jobs"; exit 0 ;;
   *" jobs "*) cat "$STUB_DIR/jobs" 2>/dev/null; exit 0 ;;
 esac
@@ -788,11 +790,14 @@ class UpgradeTests(unittest.TestCase):
     def test_finishing_an_upgrade_suc_gave_up_on(self):
         # Every node on the version, one cordoned with a failed SUC job: run the upgrade again.
         self.nodes(["s1=" + V36, "a1=" + V36 + "=True=true"], ["s1=" + V36, "a1=" + V36])
-        (self.bed.dir / "jobs").write_text("apply-agent-plan-on-a1-with-x=True\napply-server-plan-on-s1-with-x=\n")
+        (self.bed.dir / "jobs").write_text("apply-agent-plan-on-a1-with-x=True=agent-plan\napply-server-plan-on-s1-with-x==server-plan\n")
         self.assertEqual(0, self.run_it(SHELLS[0], CTX_READ_rke2_facts_previous=V35))
         self.assertEqual(["upgrade", "both", V36], self.bed.args())
         self.assertIn("apply-agent-plan-on-a1-with-x", self.bed.read("deleted"))
         self.assertNotIn("apply-server-plan", self.bed.read("deleted"))
+        touched = self.bed.read("touched")  # SUC makes a new job only once the plan changes
+        self.assertIn("annotate plan agent-plan", touched)
+        self.assertNotIn("server-plan", touched)
         facts = self.facts()
         self.assertEqual((V35, []), (facts["previous"], facts["unfinished"]))
         self.assertIn("didn't finish on:", self.bed.read("log"))
