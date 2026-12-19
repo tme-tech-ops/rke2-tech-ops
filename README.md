@@ -207,9 +207,12 @@ deployment with Install Task `install` or `install push`.
   `rancher/rke2-runtime` for it. Only the first server gets the new package: a later reinstall
   or Heal of another node stops before it changes anything, because its package holds the old
   version.
-- **If it fails**, the update names the nodes that aren't upgraded, and the snapshot. The cluster
-  keeps running, partly upgraded. Fix the cause and run the same update again: the nodes already
-  upgraded are skipped. A failed update keeps the new input values.
+- **If it fails**, the update names the nodes that aren't upgraded, aren't Ready or are still
+  cordoned, and the snapshot. The cluster keeps running, partly upgraded. Fix the cause and run the
+  same update again: the nodes already upgraded are skipped. A node that was down for a while can be
+  left on the new version but cordoned, because system-upgrade-controller gave up on it: the same
+  update deletes the failed upgrade job and redoes that node, which uncordons it. A failed update
+  keeps the new input values.
 - **Automatic reinstall** can't change RKE2 during an upgrade, nor hide a failed one: a reinstalled
   install node stops with "Nothing was changed" while its version differs from the form, and a
   standalone server's also while a node is behind, not Ready or cordoned. The update then fails

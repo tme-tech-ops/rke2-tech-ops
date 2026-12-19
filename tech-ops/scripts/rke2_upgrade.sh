@@ -95,18 +95,25 @@ nodes() {
 # record_facts <nodes list> [role]: the cluster's lowest and highest version and each node's.
 record_facts() {
     list=$1
-    low=""; high=""; entries=""
+    low=""; high=""; entries=""; open_nodes=""
     for line in $list; do
         name=${line%%=*}; rest=${line#*=}; ver=${rest%%=*}
         entries="${entries}${entries:+, }\"$(json_text "$name")\": \"$(json_text "$ver")\""
+        # name=version=Ready=unschedulable: a node not Ready, or cordoned, may not have finished its upgrade.
+        case "$line" in
+            *=*=*=*) state=${rest#*=}
+                     if [ "${state%%=*}" != "True" ] || [ "${state#*=}" = "true" ]; then
+                         open_nodes="${open_nodes}${open_nodes:+, }\"$(json_text "$name")\""
+                     fi ;;
+        esac
         if [ -z "$low" ] || [ "$(key "$ver")" -lt "$(key "$low")" ]; then low=$ver; fi
         if [ -z "$high" ] || [ "$(key "$high")" -lt "$(key "$ver")" ]; then high=$ver; fi
     done
     [ -n "$low" ] || return 1
-    facts=$(printf '{"version": "%s", "highest": "%s", "nodes": {%s}, "role": "%s", "installer_version": "%s", "installer_url": "%s", "offline_mode": %s, "registry": "%s", "snapshot": "%s", "previous": "%s"}' \
+    facts=$(printf '{"version": "%s", "highest": "%s", "nodes": {%s}, "role": "%s", "installer_version": "%s", "installer_url": "%s", "offline_mode": %s, "registry": "%s", "snapshot": "%s", "previous": "%s", "unfinished": [%s]}' \
         "$(json_text "$low")" "$(json_text "$high")" "$entries" "${2:-server}" "$(json_text "$installer")" \
         "$(json_text "$script_url")" "$([ "$offline_mode" = "true" ] && echo true || echo false)" \
-        "$(json_text "$reg_url")" "$(json_text "$snapshot")" "$(json_text "${3-$previous}")")
+        "$(json_text "$reg_url")" "$(json_text "$snapshot")" "$(json_text "${3-$previous}")" "$open_nodes")
     ctx instance runtime-properties rke2_facts "@${facts}" >/dev/null
 }
 
@@ -138,7 +145,17 @@ for line in $list; do
     [ "$ready" = "True" ] || not_ready="${not_ready} ${name}"
     [ "$unsched" = "true" ] && cordoned="${cordoned} ${name}"
 done
-if [ -z "$behind" ]; then
+# failed_jobs: system-upgrade-controller's jobs that ran out of retries. SUC
+# doesn't try that node again while they exist, and the node stays cordoned.
+failed_jobs() {
+    k -n system-upgrade get jobs -o jsonpath='{range .items[*]}{.metadata.name}={.status.conditions[?(@.type=="Failed")].status}{"\n"}{end}' 2>/dev/null \
+        | sed -n 's/=True$//p'
+}
+if [ -z "$behind" ] && { [ -n "$not_ready" ] || [ -n "$cordoned" ]; } && [ -n "$(failed_jobs)" ]; then
+    # Every node runs the version, but the last upgrade stopped on some of them:
+    # run it again below, so SUC redoes those nodes and uncordons them.
+    log "Every node runs RKE2 ${target}, but the last upgrade didn't finish on:${not_ready}${cordoned}. Finishing it."
+elif [ -z "$behind" ]; then
     # Going back to it, or to an older version still, ends what can be gone back to.
     if [ -n "$previous" ] && [ "$(key "$target")" -le "$(key "$previous")" ]; then previous=""; fi
     record_facts "$list" || fail "Couldn't record the cluster's state."
@@ -177,7 +194,8 @@ log "Upgrading the cluster to ${target}. Behind:${behind}${cordoned:+. Still cor
 
 # ---------------------------------------------------------------- 3. snapshot
 bin=$(rke2_bin) || fail "rke2 isn't installed on this server. Nothing was changed."
-previous=$low
+# The version to go back to: the one before this upgrade (unchanged when finishing one).
+[ "$(key "$low")" -lt "$(key "$target")" ] && previous=$low
 name="pre-upgrade-$(printf '%s' "$target" | tr '+' '-')"
 out=$(sudo "$bin" etcd-snapshot save --data-dir "$data" --name "$name" 2>&1) \
     || fail "The etcd snapshot before the upgrade failed, so the upgrade didn't start. Nothing was changed. $(printf '%s' "$out" | tail -n 3 | tr '\n' ' ')"
@@ -195,6 +213,9 @@ if [ "$offline_mode" = "true" ] && [ "$task" = "install push" ]; then
 fi
 
 # ---------------------------------------------------------------- 5. upgrade
+for job in $(failed_jobs); do
+    k -n system-upgrade delete job "$job" >/dev/null 2>&1 && log "Deleted system-upgrade job ${job}, which had failed, so that its node is upgraded again."
+done
 set -- upgrade both "$target"
 shown="upgrade both ${target}"
 if [ -n "$reg_url" ]; then

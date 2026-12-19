@@ -693,6 +693,11 @@ esac
 '''
 # kubectl get nodes: $STUB_DIR/nodes.after once the fake installer ran an upgrade, nodes.before until then.
 KUBECTL_STUB = r'''#!/bin/sh
+# system-upgrade jobs: $STUB_DIR/jobs (name=Failed status lines); a delete is noted in $STUB_DIR/deleted.
+case " $* " in
+  *" delete job "*) echo "$*" >> "$STUB_DIR/deleted"; : > "$STUB_DIR/jobs"; exit 0 ;;
+  *" jobs "*) cat "$STUB_DIR/jobs" 2>/dev/null; exit 0 ;;
+esac
 if grep -qx upgrade "$STUB_DIR/args" 2>/dev/null && [ -f "$STUB_DIR/nodes.after" ]; then
   cat "$STUB_DIR/nodes.after"
 else
@@ -779,6 +784,25 @@ class UpgradeTests(unittest.TestCase):
         log = self.bed.read("log")
         self.assertIn("aren't Ready: a1", log)
         self.assertIn("cordoned (unschedulable): a2", log)
+
+    def test_finishing_an_upgrade_suc_gave_up_on(self):
+        # Every node on the version, one cordoned with a failed SUC job: run the upgrade again.
+        self.nodes(["s1=" + V36, "a1=" + V36 + "=True=true"], ["s1=" + V36, "a1=" + V36])
+        (self.bed.dir / "jobs").write_text("apply-agent-plan-on-a1-with-x=True\napply-server-plan-on-s1-with-x=\n")
+        self.assertEqual(0, self.run_it(SHELLS[0], CTX_READ_rke2_facts_previous=V35))
+        self.assertEqual(["upgrade", "both", V36], self.bed.args())
+        self.assertIn("apply-agent-plan-on-a1-with-x", self.bed.read("deleted"))
+        self.assertNotIn("apply-server-plan", self.bed.read("deleted"))
+        facts = self.facts()
+        self.assertEqual((V35, []), (facts["previous"], facts["unfinished"]))
+        self.assertIn("didn't finish on:", self.bed.read("log"))
+
+    def test_unfinished_nodes_are_recorded(self):
+        # Cordoned without a failed job: nothing for the upgrade to do, but the facts say so.
+        self.nodes(["s1=" + V36, "a1=" + V36 + "=True=true", "a2=" + V36 + "=False"])
+        self.assertEqual(0, self.run_it(SHELLS[0]))
+        self.assertEqual([], self.bed.args())
+        self.assertEqual(["a1", "a2"], self.facts()["unfinished"])
 
     def test_the_version_before_is_kept_for_going_back(self):
         self.nodes(["s1=" + V35, "a1=" + V35], ["s1=" + V36, "a1=" + V36])

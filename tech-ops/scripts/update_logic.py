@@ -80,6 +80,26 @@ def going_back(asked, facts):
     before = (facts or {}).get("previous")
     return bool(before) and rke2(before) is not None and rke2(asked) == rke2(before)
 
+
+def unfinished(facts):
+    """The nodes the last record found not Ready or cordoned: an upgrade may have stopped on them."""
+    return list((facts or {}).get("unfinished") or [])
+
+
+def unfinished_drift(facts):
+    nodes = unfinished(facts)
+    return (f"{', '.join(nodes)} not Ready or cordoned at the last update: the update checks the cluster again "
+            f"and finishes an upgrade that stopped there") if nodes else None
+
+
+def unfinished_problem(want, old, facts):
+    """After an update that changed the version, every node must be Ready and schedulable."""
+    nodes = unfinished(facts)
+    if nodes and setting(want, "rke2_version") != setting(old, "rke2_version"):
+        return (f"These nodes aren't Ready or are still cordoned: {', '.join(nodes)}. Bring them back, then run "
+                f"the same update again: it finishes their upgrade.")
+    return None
+
 # --- end of the shared part
 
 
@@ -247,6 +267,8 @@ def install_drift(want, old, facts):
                                      f"{target}: recorded if this node runs it (upgrade the cluster first)")
     if installer_moves(want, old, facts):
         found["installer"] = "Script URL changed: the update records the new installer"
+    if installs(old) and unfinished_drift(facts):
+        found["unfinished"] = unfinished_drift(facts)
     return found
 
 
@@ -274,7 +296,8 @@ def postupdate_problems(want, old, facts):
     if facts.get("version") != asked or behind:
         return [f"The cluster runs {facts.get('version') or 'an unknown version'}, not {asked}"
                 + (f" (behind: {', '.join(behind)})." if behind else ".")]
-    return []
+    problem = installs(old) and unfinished_problem(want, old, facts)
+    return [problem] if problem else []
 
 
 def drift(node_id, items):

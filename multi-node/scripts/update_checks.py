@@ -355,6 +355,26 @@ def going_back(asked, facts):
     before = (facts or {}).get("previous")
     return bool(before) and rke2(before) is not None and rke2(asked) == rke2(before)
 
+
+def unfinished(facts):
+    """The nodes the last record found not Ready or cordoned: an upgrade may have stopped on them."""
+    return list((facts or {}).get("unfinished") or [])
+
+
+def unfinished_drift(facts):
+    nodes = unfinished(facts)
+    return (f"{', '.join(nodes)} not Ready or cordoned at the last update: the update checks the cluster again "
+            f"and finishes an upgrade that stopped there") if nodes else None
+
+
+def unfinished_problem(want, old, facts):
+    """After an update that changed the version, every node must be Ready and schedulable."""
+    nodes = unfinished(facts)
+    if nodes and setting(want, "rke2_version") != setting(old, "rke2_version"):
+        return (f"These nodes aren't Ready or are still cordoned: {', '.join(nodes)}. Bring them back, then run "
+                f"the same update again: it finishes their upgrade.")
+    return None
+
 # --- end of the shared part
 
 
@@ -502,11 +522,13 @@ def upgrade_drift(node, want, old, facts):
                                      if going_back(target, facts) else f"{running(facts, old)[0]} -> {target}")
         if installer_moves(want, old, facts):
             found["installer"] = "Script URL changed: the update records the new installer"
+        if unfinished_drift(facts):
+            found["unfinished"] = unfinished_drift(facts)
         return found
     return {}
 
 
-def postupdate_problems(want, facts):
+def postupdate_problems(want, old, facts):
     if not facts:
         return ["The update didn't record the cluster's state (rke2_facts)."]
     asked = setting(want, "rke2_version")
@@ -514,7 +536,8 @@ def postupdate_problems(want, facts):
     if facts.get("version") != asked or behind:
         return [f"The cluster runs {facts.get('version') or 'an unknown version'}, not {asked}"
                 + (f" (behind: {', '.join(behind)})." if behind else ".")]
-    return []
+    problem = unfinished_problem(want, old, facts)
+    return [problem] if problem else []
 
 
 def read_state(client):
@@ -574,7 +597,7 @@ def upgrade_node(node, op):
         ctx.returns({"resource_id": node, "diff_count": len(items), "diff": items} if items else None)
         return
     if op == "postupdate" and node == "cluster_upgrade":
-        problems = postupdate_problems(want, facts)
+        problems = postupdate_problems(want, old, facts)
         if problems:
             raise NonRecoverableError("The cluster isn't as requested after the update: " + " ".join(problems))
         ctx.logger.info("cluster_upgrade: the cluster is as requested")

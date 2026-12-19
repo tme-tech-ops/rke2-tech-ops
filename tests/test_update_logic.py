@@ -21,7 +21,7 @@ def load_standalone():
     return namespace
 
 
-MULTI_NAMES = ["rke2", "step_name", "version_problem", "going_back", "installer_release", "text", "setting", "desired_state",
+MULTI_NAMES = ["rke2", "step_name", "version_problem", "going_back", "unfinished", "unfinished_drift", "unfinished_problem", "installer_release", "text", "setting", "desired_state",
                "airgapped", "running", "version_changes", "installer_moves", "package_moves", "upgrade_installer",
                "version_refusals", "ingress_prep_needed", "upgrade_drift", "postupdate_problems"]
 MULTI_CONSTANTS = ("STEP_VERSIONS", "DEFAULT_SCRIPT_URL", "MIN_UPGRADE_INSTALLER", "DEFAULTS")
@@ -261,8 +261,30 @@ class MultiNodeTests(unittest.TestCase):
 
     def test_postupdate(self):
         problems = M["postupdate_problems"]
-        self.assertEqual([], problems({"rke2_version": V36}, facts(V36, nodes={"cp1": V36, "ag1": V36})))
-        self.assertIn("behind: ag1", problems({"rke2_version": V36}, facts(V35, nodes={"cp1": V36, "ag1": V35}, highest=V36))[0])
+        old = {"rke2_version": V35}
+        self.assertEqual([], problems({"rke2_version": V36}, old, facts(V36, nodes={"cp1": V36, "ag1": V36})))
+        self.assertIn("behind: ag1", problems({"rke2_version": V36}, old, facts(V35, nodes={"cp1": V36, "ag1": V35}, highest=V36))[0])
+        self.assertIn("still cordoned: ag1", problems({"rke2_version": V36}, old, facts(V36, unfinished=["ag1"]))[0])
+        # Without a version change, a node down isn't this update's failure.
+        self.assertEqual([], problems({"rke2_version": V36}, {"rke2_version": V36}, facts(V36, unfinished=["ag1"])))
+
+
+class UnfinishedTests(unittest.TestCase):
+    """An upgrade SUC gave up on: the facts list the nodes, and the same update runs again."""
+    def test_standalone_drift_and_postupdate(self):
+        old = {"run_arg": "install", "rke2_version": V36}
+        rec = facts(V36, unfinished=["a1"])
+        drift = S["install_drift"](dict(old), old, rec)
+        self.assertIn("a1 not Ready or cordoned", drift["unfinished"])
+        self.assertEqual({}, S["install_drift"](dict(old), old, facts(V36)))
+        self.assertIn("still cordoned: a1", S["postupdate_problems"](dict(old), dict(old, rke2_version=V35), rec)[0])
+        # A join deployment doesn't finish the cluster's upgrade.
+        join = {"run_arg": "join", "rke2_version": V36}
+        self.assertNotIn("unfinished", S["install_drift"](dict(join), join, rec))
+
+    def test_multi_node_drift(self):
+        old = {"rke2_version": V36}
+        self.assertIn("ag1", M["upgrade_drift"]("cluster_upgrade", dict(old), old, facts(V36, unfinished=["ag1"]))["unfinished"])
 
 
 class NoSecretsLoggedTests(unittest.TestCase):
