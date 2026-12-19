@@ -155,6 +155,27 @@ record_facts() {
         "$([ "$offline_mode" = "true" ] && echo true || echo false)" "$(json_text "$reg_url")")" >/dev/null
 }
 
+# In an update, "Run automatic reinstall" reinstalls a server whose upgrade
+# failed, and from then on every update reinstalls it instead of running its
+# update step (DAP updates only installed node instances). A reinstall alone
+# would report the update as done while other nodes are behind, down or
+# cordoned; so when the cluster isn't finished, run the upgrade step here: it
+# finishes the upgrade, or fails and says why.
+if [ "$workflow" = "update" ] && { [ "$task" = install ] || [ "$task" = "install push" ]; } && [ -n "$(node_version)" ]; then
+    data="$(value "${RKE2_DATA:-}")"
+    case "$data" in ""|default) data=/var/lib/rancher/rke2 ;; esac
+    want="$(value "${RKE2_VERSION:-}")"
+    unfinished=$(sudo env KUBECONFIG=/etc/rancher/rke2/rke2.yaml "$data/bin/kubectl" get nodes --request-timeout=20s \
+        -o jsonpath='{range .items[*]}{.metadata.name}={.status.nodeInfo.kubeletVersion}={.status.conditions[?(@.type=="Ready")].status}={.spec.unschedulable}{"\n"}{end}' 2>/dev/null \
+        | awk -F= -v want="$want" 'NF >= 3 && ($2 != want || $3 != "True" || $4 == "true") { printf " %s(%s, Ready=%s%s)", $1, $2, $3, ($4 == "true" ? ", cordoned" : "") }')
+    if [ -n "$unfinished" ]; then
+        log "The cluster isn't on ${want} everywhere, or not every node is Ready and schedulable:${unfinished}. This reinstall runs the update's upgrade step instead."
+        up=$(ctx download-resource tech-ops/scripts/rke2_upgrade.sh 2>/dev/null) && [ -f "$up" ] \
+            || fail "Couldn't fetch the upgrade step (tech-ops/scripts/rke2_upgrade.sh) from the blueprint. Nothing was changed."
+        RUN_ARG="$task" REG_URL="$reg_url" REG_USER="$reg_user" REG_PASS="$reg_pass" OFFLINE_MODE="$offline_mode" \
+            exec sh "$up"
+    fi
+fi
 # A reinstall during an update ("Run automatic reinstall", after a failed upgrade)
 # or a Heal never changes RKE2's version: the update's own step does
 # (rke2_upgrade.sh). Here the installer would refuse it with a message that
@@ -164,18 +185,6 @@ if [ "$workflow" != "install" ] && runs_rke2; then
     if [ -n "$have" ] && [ "$have" != "$(value "${RKE2_VERSION:-}")" ]; then
         fail "This node runs RKE2 ${have} and the form says $(value "${RKE2_VERSION:-}"): a reinstall or Heal keeps RKE2's version, and only an update's upgrade step changes it. Nothing was changed. Run the same update again once the cause above is fixed."
     fi
-fi
-# In an update, "Run automatic reinstall" reinstalls a server whose upgrade
-# failed. The install would succeed on this node and report the update as done
-# while other nodes are behind, down or cordoned: refuse, so the update fails.
-if [ "$workflow" = "update" ] && { [ "$task" = install ] || [ "$task" = "install push" ]; } && [ -n "$(node_version)" ]; then
-    data="$(value "${RKE2_DATA:-}")"
-    case "$data" in ""|default) data=/var/lib/rancher/rke2 ;; esac
-    want="$(value "${RKE2_VERSION:-}")"
-    unfinished=$(sudo env KUBECONFIG=/etc/rancher/rke2/rke2.yaml "$data/bin/kubectl" get nodes --request-timeout=20s \
-        -o jsonpath='{range .items[*]}{.metadata.name}={.status.nodeInfo.kubeletVersion}={.status.conditions[?(@.type=="Ready")].status}={.spec.unschedulable}{"\n"}{end}' 2>/dev/null \
-        | awk -F= -v want="$want" 'NF >= 3 && ($2 != want || $3 != "True" || $4 == "true") { printf " %s(%s, Ready=%s%s)", $1, $2, $3, ($4 == "true" ? ", cordoned" : "") }')
-    [ -z "$unfinished" ] || fail "The cluster isn't on ${want} everywhere, or not every node is Ready and schedulable:${unfinished}. A reinstall in an update doesn't finish an upgrade, and succeeding here would hide that. Nothing was changed. Fix those nodes and run the same update again."
 fi
 
 cd ~ || fail "No home directory."

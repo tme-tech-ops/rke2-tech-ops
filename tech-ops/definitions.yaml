@@ -222,7 +222,8 @@ node_templates:
 
   # Runs the installer for the Install Task (tech-ops/scripts/rke2_app.sh),
   # and in an update the upgrade (tech-ops/scripts/rke2_upgrade.sh). Outside
-  # the install workflow RKE2's version is kept; stop uninstalls RKE2 only when
+  # the install workflow RKE2's version is kept, except that an update's
+  # reinstall runs the upgrade while it isn't finished; stop uninstalls RKE2 only when
   # the deployment is uninstalled (tech-ops/scripts/rke2_stop.sh).
   install_app:
     type: dell.nodes.Root

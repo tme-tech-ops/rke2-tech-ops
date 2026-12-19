@@ -20,6 +20,8 @@ STUBS = {
 case "$1" in
   logger) shift; printf '%s %s\n' "$1" "$2" >> "$STUB_DIR/log" ;;
   workflow-id) printf '%s\n' "${CTX_WORKFLOW:-install}" ;;
+  # download-resource <path>: the blueprint's file, copied where ctx would put it.
+  download-resource) cp "$CTX_RESOURCES/$2" "$STUB_DIR/dl-$(basename "$2")" && printf '%s\n' "$STUB_DIR/dl-$(basename "$2")" ;;
   # A read (no value) prints CTX_READ_<property, dots as underscores>, like the recorded value.
   instance) if [ $# -ge 4 ]; then printf '%s=%s\n' "$3" "$4" >> "$STUB_DIR/props"
             else eval "printf '%s' \"\${CTX_READ_$(printf '%s' "$3" | tr '.' '_'):-}\""; fi ;;
@@ -83,7 +85,7 @@ class Bed:
         for f in ("args", "seen", "log", "props", "docker"):
             (self.dir / f).unlink(missing_ok=True)
         environ = {"PATH": f"{self.bin}:/usr/bin:/bin", "HOME": str(self.home), "STUB_DIR": str(self.dir),
-                   "CTX_WORKFLOW": workflow, "ACTIVE": active}
+                   "CTX_WORKFLOW": workflow, "ACTIVE": active, "CTX_RESOURCES": str(ROOT)}
         environ.update(settings)
         proc = subprocess.run([shell, str(copy)], env=environ, cwd=self.dir, capture_output=True, text=True)
         self.env_file_left = (workdir / ("env-" + copy.name)).exists()
@@ -961,25 +963,44 @@ class ReinstallKeepsTheVersionTests(unittest.TestCase):
         self.assertEqual(0, self.bed.run(SHELLS[0], "tech-ops/scripts/rke2_app.sh", join, workflow="update"))
         self.assertIn('"role": "join"', self.bed.read("props"))
 
-    def test_update_reinstall_refuses_an_unfinished_upgrade(self):
+    def test_update_reinstall_runs_the_upgrade_when_unfinished(self):
+        # After a failed upgrade with "Run automatic reinstall", DAP reinstalls install_app in this
+        # and every later update instead of updating it: the reinstall runs the upgrade step.
         data = self.bed.dir / "rke2data"
         (data / "bin").mkdir(parents=True)
         (data / "bin/kubectl").write_text(KUBECTL_STUB)
         (data / "bin/kubectl").chmod(0o755)
-        base = {"RUN_ARG": "install", "RKE2_VERSION": V36, "RKE2_STUB_VERSION": V36, "RKE2_DATA": str(data)}
-        for nodes, why in (([V36, V35], "s2(" + V35), ([V36, V36 + "=Unknown=true"], "Ready=Unknown, cordoned")):
-            with self.subTest(why=why):
-                (self.bed.dir / "nodes.before").write_text(node_lines("s1=" + nodes[0], "s2=" + nodes[1]))
-                self.assertEqual(1, self.bed.run(SHELLS[0], "tech-ops/scripts/rke2_app.sh", base, workflow="update"))
-                self.assertEqual([], self.bed.args())
-                self.assertIn(why, self.bed.read("log"))
-                self.assertIn("Nothing was changed", self.bed.read("log"))
+        (self.bed.bin / "sleep").write_text("#!/bin/sh\nexit 0\n")
+        (self.bed.bin / "sleep").chmod(0o755)
+        self.bed.installer("2.1.0")
+        base = {"RUN_ARG": "install", "RKE2_VERSION": V36, "RKE2_STUB_VERSION": V36, "RKE2_DATA": str(data),
+                "OFFLINE_MODE": "false"}
+        handed = "This reinstall runs the update's upgrade step instead"
+        # A node down and behind: the upgrade step refuses at once, and the update fails.
+        (self.bed.dir / "nodes.before").write_text(node_lines("s1=" + V36, "s2=" + V35 + "=Unknown=true"))
+        self.assertEqual(1, self.bed.run(SHELLS[0], "tech-ops/scripts/rke2_app.sh", base, workflow="update"))
+        self.assertEqual([], self.bed.args())
+        log = self.bed.read("log")
+        self.assertIn(handed, log)
+        self.assertIn("Ready=Unknown, cordoned", log)
+        self.assertIn("aren't Ready: s2", log)
+        # The node back but behind: the upgrade runs, and the update succeeds once every node is on it.
+        (self.bed.dir / "nodes.before").write_text(node_lines("s1=" + V36, "s2=" + V35))
+        (self.bed.dir / "nodes.after").write_text(node_lines("s1=" + V36, "s2=" + V36))
+        self.assertEqual(0, self.bed.run(SHELLS[0], "tech-ops/scripts/rke2_app.sh", base, workflow="update"))
+        self.assertEqual(["upgrade", "both", V36], self.bed.args())
+        self.assertIn(handed, self.bed.read("log"))
+        self.assertIn("Every node runs RKE2 " + V36 + ", is Ready and schedulable", self.bed.read("log"))
+        # A finished cluster: a plain reinstall.
+        (self.bed.dir / "nodes.after").unlink()
         (self.bed.dir / "nodes.before").write_text(node_lines("s1=" + V36, "s2=" + V36))
         self.assertEqual(0, self.bed.run(SHELLS[0], "tech-ops/scripts/rke2_app.sh", base, workflow="update"))
         self.assertEqual(["install"], self.bed.args())
-        # Heal is the user's own repair: not held back by another node.
+        self.assertNotIn(handed, self.bed.read("log"))
+        # Heal is the user's own repair: not held back by another node, and it doesn't upgrade.
         (self.bed.dir / "nodes.before").write_text(node_lines("s1=" + V36, "s2=" + V35))
         self.assertEqual(0, self.bed.run(SHELLS[0], "tech-ops/scripts/rke2_app.sh", base, workflow="heal"))
+        self.assertEqual(["install"], self.bed.args())
 
     def test_multi_node(self):
         base = {"ROLE": "agent", "RKE2_VERSION": V36, "RKE2_STUB_VERSION": V35, "JOIN_SERVER": "10.0.0.1",

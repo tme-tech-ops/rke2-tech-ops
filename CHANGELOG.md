@@ -43,8 +43,10 @@ version changes nothing on the VMs.
   "Nothing was changed" before anything runs.
 - Fixed (standalone): with "Run automatic reinstall", a failed upgrade could end
   in a successful update: the reinstall ran the install on the upgraded server.
-  In an update, that reinstall now refuses while a node is behind, not Ready or
-  cordoned, so the update fails and names them.
+  In an update, while a node is behind, not Ready or cordoned, that reinstall now
+  runs the upgrade step instead: it finishes the upgrade or fails and names the
+  nodes. (DAP reinstalls a node whose reinstall failed in every later update
+  instead of updating it, so a refusal there could never be got past.)
 - Changed: new clusters get RKE2 `v1.36.8+rke2r1` (was `v1.36.6+rke2r1`), with the same
   installer, `v2.1.0`.
 - Removed: the hidden inputs `offline_binary_url` and `offline_binary_access_user`. The

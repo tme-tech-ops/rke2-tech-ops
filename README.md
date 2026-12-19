@@ -216,11 +216,13 @@ deployment with Install Task `install` or `install push`.
   update deletes the failed upgrade job and touches its plan, so system-upgrade-controller redoes
   that node, which uncordons it. A failed update
   keeps the new input values.
-- **Automatic reinstall** can't change RKE2 during an upgrade, nor hide a failed one: a reinstalled
-  install node stops with "Nothing was changed" while its version differs from the form, and a
-  standalone server's also while a node is behind, not Ready or cordoned. The update then fails
-  with that reason. Still keep "Run automatic reinstall" unchecked in multi-node (see
-  [Updating a Multi-Node Deployment](#updating-a-multi-node-deployment)).
+- **Automatic reinstall** can't hide a failed upgrade. Once an upgrade has failed with "Run
+  automatic reinstall", DAP reinstalls the standalone `install` deployment's node in that update
+  and in every later one, instead of running its update step. So in an update, while a node is
+  behind, not Ready or cordoned, that reinstall runs the upgrade step itself: it finishes the
+  upgrade, or fails and says why, as the update step would. In multi-node the reinstall of the
+  upgrade step is the upgrade step. Still keep "Run automatic reinstall" unchecked in multi-node
+  (see [Updating a Multi-Node Deployment](#updating-a-multi-node-deployment)).
 - **Moving from 1.3.0.0.** An update to this version with the same RKE2 Version reads each node's
   version, records it and changes nothing. The upgrade can come in the same update.
 - **Separate updates (multi-node).** An update that changes the RKE2 version and a VM's size or
