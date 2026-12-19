@@ -801,6 +801,21 @@ class UpgradeTests(unittest.TestCase):
         facts = self.facts()
         self.assertEqual((V35, []), (facts["previous"], facts["unfinished"]))
         self.assertIn("didn't finish on:", self.bed.read("log"))
+        # No snapshot recorded from before: the one saved now says what it holds.
+        self.assertIn("resume-upgrade-v1.36.8-rke2r1-node1-", facts["snapshot"])
+        self.assertIn("not as it was before the upgrade", self.bed.read("log"))
+
+    def test_resuming_keeps_the_snapshot_from_before(self):
+        # The server is already on the target: a new snapshot would hold the half-upgraded cluster.
+        before = "/data/server/db/snapshots/pre-upgrade-v1.36.8-rke2r1-s1-1765000000"
+        self.nodes(["s1=" + V36, "a1=" + V35], ["s1=" + V36, "a1=" + V36])
+        self.assertEqual(0, self.run_it(SHELLS[0], CTX_READ_rke2_facts_previous=V35,
+                                        CTX_READ_rke2_facts_snapshot=before))
+        self.assertEqual(["upgrade", "both", V36], self.bed.args())
+        self.assertFalse((self.data / "server").exists())  # no new snapshot
+        facts = self.facts()
+        self.assertEqual((before, V35), (facts["snapshot"], facts["previous"]))
+        self.assertIn("stays the one to go back to", self.bed.read("log"))
 
     def test_unfinished_nodes_are_recorded(self):
         # Cordoned without a failed job: nothing for the upgrade to do, but the facts say so.

@@ -69,7 +69,9 @@ unset RUN_ARG REG_URL REG_USER REG_PASS OFFLINE_MODE SCRIPT_URL UPGRADE_WAIT_TIM
 [ "$offline_mode" = "true" ] && script_url=""
 installer=$(sed -n 's/^SCRIPT_VERSION=//p' ~/rke2_installer.sh 2>/dev/null | tr -d '"' | head -n 1)
 installer=${installer#v}
-snapshot=""
+# The snapshot saved before the last upgrade started, kept from the recorded facts:
+# a run that resumes or finishes that upgrade keeps it (step 3).
+snapshot=$(value "$(ctx instance runtime-properties rke2_facts.snapshot 2>/dev/null)")
 # The version before the last upgrade, kept from the recorded facts (empty if none).
 previous=$(value "$(ctx instance runtime-properties rke2_facts.previous 2>/dev/null)")
 [ -n "$(key "$previous")" ] || previous=""
@@ -196,12 +198,25 @@ log "Upgrading the cluster to ${target}. Behind:${behind}${cordoned:+. Still cor
 bin=$(rke2_bin) || fail "rke2 isn't installed on this server. Nothing was changed."
 # The version to go back to: the one before this upgrade (unchanged when finishing one).
 [ "$(key "$low")" -lt "$(key "$target")" ] && previous=$low
-name="pre-upgrade-$(printf '%s' "$target" | tr '+' '-')"
-out=$(sudo "$bin" etcd-snapshot save --data-dir "$data" --name "$name" 2>&1) \
-    || fail "The etcd snapshot before the upgrade failed, so the upgrade didn't start. Nothing was changed. $(printf '%s' "$out" | tail -n 3 | tr '\n' ' ')"
-snapshot=$(sudo sh -c "ls -t '$data'/server/db/snapshots/${name}-* 2>/dev/null | head -n 1")
-[ -n "$snapshot" ] || snapshot="${name} (in the cluster's snapshot directory)"
-log "etcd snapshot saved: ${snapshot}. It restores the cluster as it is now (README, Going back)."
+# Only a snapshot saved before any node runs the target restores the cluster as
+# it was on the old version. A run that resumes or finishes an upgrade keeps the
+# one the first run saved; a new one now would hold the half-upgraded cluster.
+if [ "$(key "$high")" -lt "$(key "$target")" ]; then
+    name="pre-upgrade-$(printf '%s' "$target" | tr '+' '-')"
+elif [ -n "$snapshot" ]; then
+    name=""
+    log "Some nodes already run ${target}: this run finishes the upgrade an earlier one started. The snapshot from before it stays the one to go back to: ${snapshot}."
+else
+    name="resume-upgrade-$(printf '%s' "$target" | tr '+' '-')"
+    warn "Some nodes already run ${target}, and no snapshot from before this upgrade is recorded. Saving one now: it holds the cluster as it is, partly upgraded, not as it was before the upgrade."
+fi
+if [ -n "$name" ]; then
+    out=$(sudo "$bin" etcd-snapshot save --data-dir "$data" --name "$name" 2>&1) \
+        || fail "The etcd snapshot before the upgrade failed, so the upgrade didn't start. Nothing was changed. $(printf '%s' "$out" | tail -n 3 | tr '\n' ' ')"
+    snapshot=$(sudo sh -c "ls -t '$data'/server/db/snapshots/${name}-* 2>/dev/null | head -n 1")
+    [ -n "$snapshot" ] || snapshot="${name} (in the cluster's snapshot directory)"
+    log "etcd snapshot saved: ${snapshot}. It restores the cluster as it is now (README, Going back)."
+fi
 
 # ---------------------------------------------------------------- 4. push (air-gapped)
 if [ "$offline_mode" = "true" ] && [ "$task" = "install push" ]; then

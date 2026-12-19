@@ -34,6 +34,8 @@ version changes nothing on the VMs.
 - Added: nodes left not Ready or cordoned by an upgrade are recorded, and the same
   update runs again for them: it deletes system-upgrade-controller's failed jobs and
   touches their plans, so those nodes are upgraded again and uncordoned.
+- Added: an update that resumes or finishes an upgrade keeps the snapshot from before
+  it started instead of saving one of the half-upgraded cluster.
 - Added: hidden input `upgrade_wait_timeout` (default 3600 seconds): how long the
   upgrade waits for every node.
 - Fixed: a reinstall or Heal with a different RKE2 Version than the node runs used to

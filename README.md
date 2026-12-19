@@ -160,7 +160,9 @@ deployment with Install Task `install` or `install push`.
 - **What happens.** On the first server (multi-node: CP1) the update:
   1. checks that every node is `Ready` and the installer is `v2.1.0` or later;
   2. saves an etcd snapshot named `pre-upgrade-<version>` (`+` written as `-`) in
-     `<data dir>/server/db/snapshots` and names it in the log;
+     `<data dir>/server/db/snapshots` and names it in the log. An update that finishes an
+     upgrade an earlier one started (some nodes already run the new version) saves none and
+     names that earlier snapshot again: a new one would hold the half-upgraded cluster;
   3. runs the installer's `upgrade both <version>`. RKE2's system-upgrade-controller upgrades
      the servers, then the agents, one node at a time: it cordons the node (without draining
      it), replaces RKE2, restarts it and uncordons it. The pods on a node restart with it; on a
@@ -240,7 +242,8 @@ what changed in Kubernetes since then is lost; volumes on the nodes keep their d
    `INSTALL_RKE2_ARTIFACT_PATH=<folder>` with the RKE2 files of the old offline package.
 3. On the first server, restore:
    `sudo rke2 server --cluster-reset --cluster-reset-restore-path=<snapshot>` (the log of the
-   update names it), then `sudo systemctl start rke2-server`.
+   update names it; use a `pre-upgrade-` one, not a `resume-upgrade-` one, which an update saves
+   only when it resumes an upgrade with no snapshot on record), then `sudo systemctl start rke2-server`.
 4. On the other servers, `sudo rm -rf <data dir>/server/db`, then start `rke2-server`. Then start
    `rke2-agent` on the agents.
 5. Update the deployment with the old RKE2 Version (air-gapped: and the old package's secret).
