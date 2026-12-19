@@ -165,6 +165,18 @@ if [ "$workflow" != "install" ] && runs_rke2; then
         fail "This node runs RKE2 ${have} and the form says $(value "${RKE2_VERSION:-}"): a reinstall or Heal keeps RKE2's version, and only an update's upgrade step changes it. Nothing was changed. Run the same update again once the cause above is fixed."
     fi
 fi
+# In an update, "Run automatic reinstall" reinstalls a server whose upgrade
+# failed. The install would succeed on this node and report the update as done
+# while other nodes are behind, down or cordoned: refuse, so the update fails.
+if [ "$workflow" = "update" ] && { [ "$task" = install ] || [ "$task" = "install push" ]; } && [ -n "$(node_version)" ]; then
+    data="$(value "${RKE2_DATA:-}")"
+    case "$data" in ""|default) data=/var/lib/rancher/rke2 ;; esac
+    want="$(value "${RKE2_VERSION:-}")"
+    unfinished=$(sudo env KUBECONFIG=/etc/rancher/rke2/rke2.yaml "$data/bin/kubectl" get nodes --request-timeout=20s \
+        -o jsonpath='{range .items[*]}{.metadata.name}={.status.nodeInfo.kubeletVersion}={.status.conditions[?(@.type=="Ready")].status}={.spec.unschedulable}{"\n"}{end}' 2>/dev/null \
+        | awk -F= -v want="$want" 'NF >= 3 && ($2 != want || $3 != "True" || $4 == "true") { printf " %s(%s, Ready=%s%s)", $1, $2, $3, ($4 == "true" ? ", cordoned" : "") }')
+    [ -z "$unfinished" ] || fail "The cluster isn't on ${want} everywhere, or not every node is Ready and schedulable:${unfinished}. A reinstall in an update doesn't finish an upgrade, and succeeding here would hide that. Nothing was changed. Fix those nodes and run the same update again."
+fi
 
 cd ~ || fail "No home directory."
 [ -x ./rke2_installer.sh ] || fail "~/rke2_installer.sh is missing: env_precheck didn't put it there."

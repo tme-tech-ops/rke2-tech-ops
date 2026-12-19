@@ -36,6 +36,10 @@ version changes nothing on the VMs.
 - Fixed: a reinstall or Heal with a different RKE2 Version than the node runs used to
   run the installer, which refused and pointed to `upgrade`. It now stops with
   "Nothing was changed" before anything runs.
+- Fixed (standalone): with "Run automatic reinstall", a failed upgrade could end
+  in a successful update: the reinstall ran the install on the upgraded server.
+  In an update, that reinstall now refuses while a node is behind, not Ready or
+  cordoned, so the update fails and names them.
 - Changed: new clusters get RKE2 `v1.36.8+rke2r1` (was `v1.36.6+rke2r1`), with the same
   installer, `v2.1.0`.
 - Removed: the hidden inputs `offline_binary_url` and `offline_binary_access_user`. The

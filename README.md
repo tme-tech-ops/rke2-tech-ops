@@ -210,8 +210,10 @@ deployment with Install Task `install` or `install push`.
 - **If it fails**, the update names the nodes that aren't upgraded, and the snapshot. The cluster
   keeps running, partly upgraded. Fix the cause and run the same update again: the nodes already
   upgraded are skipped. A failed update keeps the new input values.
-- **Automatic reinstall** can't change RKE2 during an upgrade: a reinstalled install node stops
-  with "Nothing was changed". Still keep "Run automatic reinstall" unchecked in multi-node (see
+- **Automatic reinstall** can't change RKE2 during an upgrade, nor hide a failed one: a reinstalled
+  install node stops with "Nothing was changed" while its version differs from the form, and a
+  standalone server's also while a node is behind, not Ready or cordoned. The update then fails
+  with that reason. Still keep "Run automatic reinstall" unchecked in multi-node (see
   [Updating a Multi-Node Deployment](#updating-a-multi-node-deployment)).
 - **Moving from 1.3.0.0.** An update to this version with the same RKE2 Version reads each node's
   version, records it and changes nothing. The upgrade can come in the same update.

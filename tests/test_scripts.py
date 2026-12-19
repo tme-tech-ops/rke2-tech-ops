@@ -914,6 +914,26 @@ class ReinstallKeepsTheVersionTests(unittest.TestCase):
         self.assertEqual(0, self.bed.run(SHELLS[0], "tech-ops/scripts/rke2_app.sh", join, workflow="update"))
         self.assertIn('"role": "join"', self.bed.read("props"))
 
+    def test_update_reinstall_refuses_an_unfinished_upgrade(self):
+        data = self.bed.dir / "rke2data"
+        (data / "bin").mkdir(parents=True)
+        (data / "bin/kubectl").write_text(KUBECTL_STUB)
+        (data / "bin/kubectl").chmod(0o755)
+        base = {"RUN_ARG": "install", "RKE2_VERSION": V36, "RKE2_STUB_VERSION": V36, "RKE2_DATA": str(data)}
+        for nodes, why in (([V36, V35], "s2(" + V35), ([V36, V36 + "=Unknown=true"], "Ready=Unknown, cordoned")):
+            with self.subTest(why=why):
+                (self.bed.dir / "nodes.before").write_text(node_lines("s1=" + nodes[0], "s2=" + nodes[1]))
+                self.assertEqual(1, self.bed.run(SHELLS[0], "tech-ops/scripts/rke2_app.sh", base, workflow="update"))
+                self.assertEqual([], self.bed.args())
+                self.assertIn(why, self.bed.read("log"))
+                self.assertIn("Nothing was changed", self.bed.read("log"))
+        (self.bed.dir / "nodes.before").write_text(node_lines("s1=" + V36, "s2=" + V36))
+        self.assertEqual(0, self.bed.run(SHELLS[0], "tech-ops/scripts/rke2_app.sh", base, workflow="update"))
+        self.assertEqual(["install"], self.bed.args())
+        # Heal is the user's own repair: not held back by another node.
+        (self.bed.dir / "nodes.before").write_text(node_lines("s1=" + V36, "s2=" + V35))
+        self.assertEqual(0, self.bed.run(SHELLS[0], "tech-ops/scripts/rke2_app.sh", base, workflow="heal"))
+
     def test_multi_node(self):
         base = {"ROLE": "agent", "RKE2_VERSION": V36, "RKE2_STUB_VERSION": V35, "JOIN_SERVER": "10.0.0.1",
                 "JOIN_TOKEN": "K10abc::server:def"}
