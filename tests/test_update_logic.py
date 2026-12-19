@@ -299,3 +299,62 @@ class NoSecretsLoggedTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RefusedUpdateDriftTests(unittest.TestCase):
+    """main() of update_logic.py with a fake dell: a node other than update_checks gets no drift in a refused
+    update, and records why in update_refused for its scripts."""
+
+    def run_main(self, node, new_inputs, recorded):
+        import sys
+        import types
+        returned, props = [], {"rke2_facts": recorded}
+
+        class Ctx:
+            class node: id = node
+            class operation: name = "dell.interfaces.lifecycle.check_drift"
+            class deployment: id = "dep"
+            class instance: runtime_properties = props
+            class logger:
+                info = warning = staticmethod(lambda msg: None)
+            workflow_id, execution_id = "update", "ex"
+            returns = staticmethod(returned.append)
+
+        class Client:
+            class executions:
+                get = staticmethod(lambda i: types.SimpleNamespace(parameters={"update_id": "u"}))
+            class deployment_updates:
+                get = staticmethod(lambda i, _include=None: {
+                    "old_inputs": {"run_arg": "install", "rke2_version": V36},
+                    "new_inputs": new_inputs})
+            class node_instances:
+                list = staticmethod(lambda **kw: [types.SimpleNamespace(runtime_properties=props)])
+
+        dell = types.ModuleType("dell")
+        dell.ctx = Ctx
+        exceptions = types.ModuleType("dell.exceptions")
+        exceptions.NonRecoverableError = RuntimeError
+        manager = types.ModuleType("dell.manager")
+        manager.get_rest_client = lambda: Client
+        saved = {k: sys.modules.get(k) for k in ("dell", "dell.exceptions", "dell.manager")}
+        sys.modules.update({"dell": dell, "dell.exceptions": exceptions, "dell.manager": manager})
+        try:
+            S["main"]()
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+        return returned, props
+
+    def test_refused(self):
+        for node in ("install_app", "env_precheck"):
+            with self.subTest(node=node):
+                returned, props = self.run_main(node, {"rke2_version": V36_6}, facts(V36))
+                self.assertEqual([None], returned)
+                self.assertIn("older", props["update_refused"])
+
+    def test_not_refused(self):
+        returned, props = self.run_main("install_app", {"rke2_version": V36}, facts(V36))
+        self.assertEqual("", props["update_refused"])

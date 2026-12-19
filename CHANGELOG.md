@@ -47,6 +47,11 @@ version changes nothing on the VMs.
   runs the upgrade step instead: it finishes the upgrade or fails and names the
   nodes. (DAP reinstalls a node whose reinstall failed in every later update
   instead of updating it, so a refusal there could never be got past.)
+- Fixed: an update refused by `update_checks` still ran the other nodes' update steps,
+  because DAP goes on with them when one node fails. Multi-node, an update that changed
+  the RKE2 version and a VM's size upgraded RKE2 although it was refused. Now every
+  node's drift check asks the same question, a refused update gets no drift on them,
+  and the upgrade, the installer download and the Traefik step check it again first.
 - Changed: new clusters get RKE2 `v1.36.8+rke2r1` (was `v1.36.6+rke2r1`), with the same
   installer, `v2.1.0`.
 - Removed: the hidden inputs `offline_binary_url` and `offline_binary_access_user`. The

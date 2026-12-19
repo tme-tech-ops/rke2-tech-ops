@@ -581,16 +581,56 @@ def vms_changing(client, children):
     return found
 
 
+def refusal_reasons(client):
+    """Why this update can't go ahead (an empty list if it can), with what it was read from. update_checks says why;
+    every other node asks the same, because DAP runs their update steps even when update_checks fails."""
+    children = vm_deployments(client)
+    want, old, facts = read_state(client)
+    reasons = version_refusals(want, old, facts)
+    vm_reason = problem(client, children)
+    if vm_reason:
+        reasons.append(vm_reason)
+    target = version_changes(want, old, facts)
+    if target and not reasons:
+        changing = vms_changing(client, children)
+        if changing:
+            reasons.append(
+                f"This update changes the RKE2 version and also {', '.join(changing)}. A VM that restarts "
+                f"for a resize while the upgrade restarts RKE2 node by node can stall either one, so they "
+                f"go in separate updates: set the VMs back to their current sizes and upgrade, then resize "
+                f"in another update. Nothing was changed.")
+    if not reasons:
+        try:
+            risk = mgmt_nic_risks(client, children)
+            if risk:
+                reasons.append(risk)
+        except Exception as err:  # can't tell: the utility VM checks it again
+            ctx.logger.warning(f"update checks: could not check whether a VM has moved ({err})")
+    return reasons, target, want, old, facts, children
+
+
 def upgrade_node(node, op):
     """check_drift and postupdate of the nodes other than update_checks."""
+    refused = ""
     try:
-        want, old, facts = read_state(get_rest_client())
+        client = get_rest_client()
+        if op == "check_drift" and updating(client):
+            reasons, _, want, old, facts, _ = refusal_reasons(client)
+            refused = " ".join(reasons)
+        else:
+            want, old, facts = read_state(client)
     except Exception as err:  # API not reachable: rke2_upgrade.sh checks again on the VM
         ctx.logger.warning(f"{node}: could not read this update ({err}); no change from here")
         if op == "check_drift":
             ctx.returns(None)
         return
     if op == "check_drift":
+        # A refused update gets no drift here, and the scripts see update_refused and change nothing.
+        ctx.instance.runtime_properties["update_refused"] = refused
+        if refused:
+            ctx.logger.info(f"{node}: not updated: update_checks refuses this update")
+            ctx.returns(None)
+            return
         items = upgrade_drift(node, want, old, facts)
         for name, why in items.items():
             ctx.logger.info(f"{node}: {name}: {why}")
@@ -614,21 +654,7 @@ def main():
     try:
         client = get_rest_client()
         if updating(client):  # not install, nor the check_drift workflow
-            children = vm_deployments(client)
-            want, old, facts = read_state(client)
-            reasons = version_refusals(want, old, facts)
-            vm_reason = problem(client, children)
-            if vm_reason:
-                reasons.append(vm_reason)
-            target = version_changes(want, old, facts)
-            if target and not reasons:
-                changing = vms_changing(client, children)
-                if changing:
-                    reasons.append(
-                        f"This update changes the RKE2 version and also {', '.join(changing)}. A VM that restarts "
-                        f"for a resize while the upgrade restarts RKE2 node by node can stall either one, so they "
-                        f"go in separate updates: set the VMs back to their current sizes and upgrade, then resize "
-                        f"in another update. Nothing was changed.")
+            reasons, target, want, old, facts, children = refusal_reasons(client)
             if op == "check_drift" and target and not reasons and going_back(target, facts):
                 ctx.logger.warning(
                     f"update checks: recording {target} after going back with the snapshot. The update checks "
@@ -639,11 +665,6 @@ def main():
                     f"cordoned and restarts RKE2 in turn, servers first; pods keep running. An etcd snapshot is "
                     f"saved first, and the update doesn't go back by itself (README, Upgrading RKE2).")
             reason = " ".join(reasons) or None
-            if not reason:
-                try:
-                    reason = mgmt_nic_risks(client, children)
-                except Exception as err:  # can't tell: the utility VM checks it again
-                    ctx.logger.warning(f"update checks: could not check whether a VM has moved ({err})")
             if op == "check_drift" and not reason:
                 try:
                     for warning in force_warnings(client, children):

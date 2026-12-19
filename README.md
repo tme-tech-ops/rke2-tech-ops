@@ -228,6 +228,9 @@ deployment with Install Task `install` or `install push`.
 - **Separate updates (multi-node).** An update that changes the RKE2 version and a VM's size or
   disks is refused: a VM that restarts for a resize while the upgrade restarts RKE2 node by node
   can stall either one.
+- **A refused update changes nothing.** When the update checks refuse an update (they say why on
+  `update_checks`), no node of the deployment runs its update step: neither the upgrade, nor the
+  installer download, nor the Traefik line in `config.yaml`.
 
 ### Going back
 

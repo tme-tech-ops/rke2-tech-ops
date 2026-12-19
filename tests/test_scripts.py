@@ -1008,3 +1008,42 @@ class ReinstallKeepsTheVersionTests(unittest.TestCase):
         self.assertEqual(1, self.bed.run(SHELLS[0], "multi-node/scripts/rke2_app.sh", base, workflow="update"))
         self.assertEqual([], self.bed.args())
         self.assertEqual(0, self.bed.run(SHELLS[0], "multi-node/scripts/rke2_app.sh", dict(base, RKE2_STUB_VERSION=V36), workflow="update"))
+
+
+class RefusedUpdateTests(unittest.TestCase):
+    """DAP runs every node's update step even when update_checks refuses the update: each script that changes
+    the VMs reads update_refused, which its node's check_drift recorded, and changes nothing."""
+
+    SCRIPTS = ("tech-ops/scripts/rke2_upgrade.sh", "multi-node/scripts/rke2_upgrade.sh",
+               "multi-node/scripts/ingress_off_prep.sh", "tech-ops/scripts/env_precheck.sh",
+               "multi-node/scripts/env_precheck.sh")
+
+    def setUp(self):
+        self.bed = Bed()
+        self.cfg = self.bed.dir / "config.yaml"
+        self.cfg.write_text("disable:\n  - rke2-ingress-nginx\n")
+
+    def tearDown(self):
+        self.bed.close()
+
+    def test_a_refused_update_changes_nothing(self):
+        settings = {"RUN_ARG": "install", "RKE2_VERSION": "v1.36.8+rke2r1", "RKE2_CONFIG_FILE": str(self.cfg),
+                    "CTX_READ_update_refused": "This update changes the RKE2 version and also ag1 (vCPUs)."}
+        for script in self.SCRIPTS:
+            with self.subTest(script=script):
+                self.assertEqual(1, self.bed.run(SHELLS[0], script, settings, workflow="update"))
+                self.assertEqual([], self.bed.args())
+                self.assertIn("This update is refused, so this step changes nothing", self.bed.read("log"))
+                self.assertIn("ag1 (vCPUs)", self.bed.read("log"))
+        self.assertEqual("disable:\n  - rke2-ingress-nginx\n", self.cfg.read_text())
+
+    def test_only_an_update_is_held(self):
+        # The recorded refusal is from the last update; outside one (Execute operation, install) it isn't read.
+        settings = {"RKE2_CONFIG_FILE": str(self.cfg), "CTX_READ_update_refused": "Refused before."}
+        self.assertEqual(0, self.bed.run(SHELLS[0], "multi-node/scripts/ingress_off_prep.sh", settings,
+                                         workflow="execute_operation"))
+        self.assertIn("rke2-traefik", self.cfg.read_text())
+
+    def test_none_is_not_a_refusal(self):
+        settings = {"RKE2_CONFIG_FILE": str(self.cfg), "CTX_READ_update_refused": "None"}
+        self.assertEqual(0, self.bed.run(SHELLS[0], "multi-node/scripts/ingress_off_prep.sh", settings, workflow="update"))

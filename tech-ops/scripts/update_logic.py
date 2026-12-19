@@ -353,6 +353,14 @@ def main():
         return
 
     if op == "check_drift":
+        # DAP runs every node's update step even when update_checks refuses the update, so each node asks the same
+        # question: a refused update gets no drift here, and the scripts see update_refused and change nothing.
+        refused = " ".join(refusals(want, old, facts)) if workflow == "update" else ""
+        ctx.instance.runtime_properties["update_refused"] = refused
+        if refused:
+            ctx.logger.info(f"{node}: not updated: update_checks refuses this update")
+            ctx.returns(None)
+            return
         if node == "env_precheck":
             items = precheck_drift(want, old, facts)
         elif node == "install_app":
