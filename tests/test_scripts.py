@@ -830,17 +830,20 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(V35, self.facts()["previous"])
         # A later update that upgrades nothing keeps it.
         self.nodes(["s1=" + V36, "a1=" + V36])
-        self.assertEqual(0, self.run_it(SHELLS[0], CTX_READ_rke2_facts_previous=V35))
-        self.assertEqual(V35, self.facts()["previous"])
+        snap = "/data/server/db/snapshots/pre-upgrade-v1.36.8-rke2r1-s1-1765000000"
+        self.assertEqual(0, self.run_it(SHELLS[0], CTX_READ_rke2_facts_previous=V35, CTX_READ_rke2_facts_snapshot=snap))
+        self.assertEqual((V35, snap), (self.facts()["previous"], self.facts()["snapshot"]))
 
     def test_going_back_records_after_the_restore(self):
         for shell in SHELLS:
             with self.subTest(shell=shell):
                 self.nodes(["s1=" + V35, "a1=" + V35])
-                self.assertEqual(0, self.run_it(shell, version=V35, CTX_READ_rke2_facts_previous=V35))
+                self.assertEqual(0, self.run_it(shell, version=V35, CTX_READ_rke2_facts_previous=V35,
+                                                CTX_READ_rke2_facts_snapshot="/data/x/pre-upgrade-v1.36.8-rke2r1-s1-1"))
                 self.assertEqual([], self.bed.args())
                 facts = self.facts()
-                self.assertEqual((V35, ""), (facts["version"], facts["previous"]))
+                # Nothing to go back to any more: neither the version nor its snapshot.
+                self.assertEqual((V35, "", ""), (facts["version"], facts["previous"], facts["snapshot"]))
                 self.assertFalse((self.data / "server").exists())  # no snapshot
 
     def test_going_back_before_the_restore_is_refused(self):

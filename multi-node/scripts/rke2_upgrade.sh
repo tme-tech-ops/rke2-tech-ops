@@ -159,7 +159,8 @@ if [ -z "$behind" ] && { [ -n "$not_ready" ] || [ -n "$cordoned" ]; } && [ -n "$
     log "Every node runs RKE2 ${target}, but the last upgrade didn't finish on:${not_ready}${cordoned}. Finishing it."
 elif [ -z "$behind" ]; then
     # Going back to it, or to an older version still, ends what can be gone back to.
-    if [ -n "$previous" ] && [ "$(key "$target")" -le "$(key "$previous")" ]; then previous=""; fi
+    # Its snapshot goes with it: it held the cluster before the upgrade that was undone.
+    if [ -n "$previous" ] && [ "$(key "$target")" -le "$(key "$previous")" ]; then previous=""; snapshot=""; fi
     record_facts "$list" || fail "Couldn't record the cluster's state."
     log "Every node runs RKE2 ${target}: nothing to upgrade. Recorded."
     # An upgrade wouldn't change these: say so, and leave them to the user.
@@ -216,6 +217,8 @@ if [ -n "$name" ]; then
     snapshot=$(sudo sh -c "ls -t '$data'/server/db/snapshots/${name}-* 2>/dev/null | head -n 1")
     [ -n "$snapshot" ] || snapshot="${name} (in the cluster's snapshot directory)"
     log "etcd snapshot saved: ${snapshot}. It restores the cluster as it is now (README, Going back)."
+    # Recorded at once, so a run that resumes this upgrade finds it even if this one ends with no API.
+    record_facts "$list" || warn "Couldn't record the snapshot's name; the log above has it."
 fi
 
 # ---------------------------------------------------------------- 4. push (air-gapped)
