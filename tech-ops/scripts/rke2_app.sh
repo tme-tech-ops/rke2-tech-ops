@@ -207,8 +207,9 @@ rc=$?
 # the installer for a long time.
 [ "$rc" -eq 0 ] || fail "rke2_installer.sh ${shown} failed with exit code ${rc}."
 log "rke2_installer.sh ${shown} completed."
-# Only at install: a reinstall or Heal sees this node alone, and would replace
-# what the upgrade recorded for the whole cluster (rke2_upgrade.sh).
-if [ "$workflow" = "install" ] && runs_rke2; then
+# A join deployment's record is its own node, always. A server's covers the
+# whole cluster, so only its install records it here: a reinstall or Heal sees
+# this node alone, and would replace what the upgrade recorded (rke2_upgrade.sh).
+if runs_rke2 && { [ "$task" = join ] || [ "$workflow" = "install" ]; }; then
     record_facts || ctx logger warning "RKE2 is installed, but its version couldn't be recorded. The next update records it."
 fi
