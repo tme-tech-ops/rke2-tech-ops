@@ -770,6 +770,16 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(V36, self.facts()["version"])
         self.assertFalse((self.data / "server").exists())  # no snapshot
 
+    def test_on_the_version_a_node_down_only_warns(self):
+        # Nothing to upgrade: recording doesn't need every node Ready.
+        self.nodes(["s1=" + V36, "a1=" + V36 + "=False", "a2=" + V36 + "=True=true"])
+        self.assertEqual(0, self.run_it(SHELLS[0]))
+        self.assertEqual([], self.bed.args())
+        self.assertEqual(V36, self.facts()["version"])
+        log = self.bed.read("log")
+        self.assertIn("aren't Ready: a1", log)
+        self.assertIn("cordoned (unschedulable): a2", log)
+
     def test_the_version_before_is_kept_for_going_back(self):
         self.nodes(["s1=" + V35, "a1=" + V35], ["s1=" + V36, "a1=" + V36])
         self.assertEqual(0, self.run_it(SHELLS[0]))

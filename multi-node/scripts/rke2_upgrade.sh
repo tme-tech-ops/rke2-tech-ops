@@ -8,8 +8,8 @@
 #
 # On a deployment whose Install Task installed the cluster (install, install
 # push), in this order:
-#   1. reads every node's version. When they all run RKE2 Version, are Ready and
-#      schedulable, it only records them;
+#   1. reads every node's version. When they all run RKE2 Version, it only
+#      records them (and warns about nodes not Ready or cordoned);
 #   2. checks, changing nothing: the cluster answers, every node is Ready, the
 #      version is not lower and at most one Kubernetes minor ahead, the
 #      installer is v2.1.0 or later; air-gapped, the node has a registry and the
@@ -138,11 +138,14 @@ for line in $list; do
     [ "$ready" = "True" ] || not_ready="${not_ready} ${name}"
     [ "$unsched" = "true" ] && cordoned="${cordoned} ${name}"
 done
-if [ -z "$behind" ] && [ -z "$not_ready" ] && [ -z "$cordoned" ]; then
+if [ -z "$behind" ]; then
     # Going back to it, or to an older version still, ends what can be gone back to.
     if [ -n "$previous" ] && [ "$(key "$target")" -le "$(key "$previous")" ]; then previous=""; fi
     record_facts "$list" || fail "Couldn't record the cluster's state."
-    log "Every node runs RKE2 ${target}, is Ready and schedulable: nothing to upgrade. Recorded."
+    log "Every node runs RKE2 ${target}: nothing to upgrade. Recorded."
+    # An upgrade wouldn't change these: say so, and leave them to the user.
+    [ -z "$not_ready" ] || warn "These nodes aren't Ready:${not_ready}."
+    [ -z "$cordoned" ] || warn "These nodes are cordoned (unschedulable):${cordoned}. Uncordon them with kubectl uncordon if nothing else should keep them so."
     exit 0
 fi
 
