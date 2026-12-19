@@ -22,15 +22,18 @@ inputs:
     type: string
     hidden: false
     required: true
-    allow_update: false
+    allow_update: true
     display_label: RKE2 Version
     description: |
       RKE2 Kubernetes version to install, up to 1.36. With an offline package, the
-      version the package was saved with.
-    default: "v1.36.6+rke2r1"
+      version the package was saved with. An update to a newer version upgrades the
+      cluster when Install Task is install or install push (one Kubernetes minor
+      version at a time, never lower); on a join deployment it records the version
+      the cluster runs. See the README, Upgrading RKE2.
+    default: "v1.36.8+rke2r1"
     constraints:
       - pattern: '^v1\.([0-9]|[12][0-9]|3[0-6])\.[0-9]+\+rke2r[0-9]+$'
-        error_message: "Enter an RKE2 version up to 1.36, such as v1.36.6+rke2r1. The installer doesn't support 1.37 and later yet."
+        error_message: "Enter an RKE2 version up to 1.36, such as v1.36.8+rke2r1. The installer doesn't support 1.37 and later yet."
     display:
       group: rke2_config
       index: 1
@@ -742,11 +745,12 @@ inputs:
     type: secret_key
     hidden: false
     only_with: offline_mode
-    allow_update: false
+    allow_update: true
     display_label: Offline Binary Configuration Secret
     description: |
       Secret containing url, username, access_token, and
-      version of the offline archive binary.
+      version of the offline archive binary. To upgrade an air-gapped cluster,
+      select the secret of a package saved for the new version in the same update.
     constraints:
     - type: binary_configuration
       error_message: Select a secret of type binary_configuration.
@@ -877,12 +881,13 @@ inputs:
     type: string
     hidden: false
     exclusive_with: offline_mode
-    allow_update: false
+    allow_update: true
     display_label: Script URL
     description: >
       URL of the RKE2 installer script (rke2_installer.sh). The default is the
       installer release this version was tested with (v2.1.0). A GitHub release
-      asset is checked against that release's SHA256SUMS before it runs.
+      asset is checked against that release's SHA256SUMS before it runs. An update
+      can change it; an upgrade needs v2.1.0 or later.
     default: "https://github.com/Chubtoad5/rke2-installer/releases/download/v2.1.0/rke2_installer.sh"
     constraints:
       - pattern: '^https?://[^\s''"$`\\]+/rke2_installer\.sh$'
@@ -917,6 +922,19 @@ inputs:
     display:
       group: env_config
       index: 25
+
+  upgrade_wait_timeout:
+    type: integer
+    hidden: true
+    allow_update: true
+    display_label: Upgrade Wait Timeout
+    description: |
+      Seconds an upgrade waits for every node to run the new version before the
+      update fails (UPGRADE_WAIT_TIMEOUT). Each node takes a few minutes, one at a time.
+    default: 3600
+    constraints:
+      - in_range: [300, 14400]
+        error_message: Must be between 300 and 14400 seconds.
 
   hide_log_output:
     type: list
@@ -954,31 +972,7 @@ inputs:
       index: 35
 
 # Hidden Inputs
-  offline_binary_url:
-    type: string
-    hidden: true
-    allow_update: false
-    display_label: Offline Binary URL
-    description: |
-      URL of the OS Image that will be used to create
-      the Virtual Machine.
-    default:
-      get_secret:
-      - get_input: offline_binary_secret
-      - binary_image_url
 
-  offline_binary_access_user:
-    type: string
-    allow_update: false
-    hidden: true
-    display_label: Offline Binary Username
-    description: |
-      User name of the Repository of the Image Binary that will be
-      used to create the Virtual Machine.
-    default:
-      get_secret:
-      - get_input: offline_binary_secret
-      - binary_image_access_user
 
   upload_binary_url:
     type: string

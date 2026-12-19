@@ -119,6 +119,22 @@ if [ -n "$reg_url" ]; then
     shown="${shown} -registry ${reg_url} ${reg_user} ****"
 fi
 
+# A reinstall during an update ("Run automatic reinstall", after a failed upgrade)
+# or a Heal never changes RKE2's version: cluster_upgrade does (rke2_upgrade.sh).
+# Here the installer would refuse it with a message that points to its own
+# upgrade command, so say what to do instead.
+if [ "$(ctx workflow-id 2>/dev/null || echo unknown)" != "install" ]; then
+    have=""
+    b=$(command -v rke2) || b=""
+    for c in /usr/local/bin/rke2 /opt/rke2/bin/rke2 /usr/bin/rke2; do
+        [ -x "$c" ] && { b=$c; break; }
+    done
+    [ -n "$b" ] && have=$("$b" --version 2>/dev/null | awk '/^rke2 version/ { print $3; exit }')
+    if [ -n "$have" ] && [ "$have" != "$(value "${RKE2_VERSION:-}")" ]; then
+        fail "This node runs RKE2 ${have} and the form says $(value "${RKE2_VERSION:-}"): a reinstall or Heal keeps RKE2's version, and only the update's cluster_upgrade step changes it. Nothing was changed. Run the same update again once the cause above is fixed."
+    fi
+fi
+
 cd ~ || fail "No home directory."
 [ -x ./rke2_installer.sh ] || fail "~/rke2_installer.sh is missing: the precheck didn't put it there."
 # An offline package holds one RKE2 version. Installers before v2.1.0 don't compare:

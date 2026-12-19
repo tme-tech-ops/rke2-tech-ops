@@ -2,8 +2,9 @@ tosca_definitions_version: dell_1_1
 
 description: >
   This blueprint runs one rke2_installer.sh task (install RKE2, join a cluster, add Velero or
-  monitoring, save or push images) on an existing edge-cloudinit VM. Its settings are fixed at
-  install; an update doesn't re-run the task.
+  monitoring, save or push images) on an existing edge-cloudinit VM. An update to a newer RKE2
+  Version upgrades the cluster from the deployment that installed it; the other settings are
+  fixed at install.
 
 imports:
   - dell/types/types.yaml
@@ -110,7 +111,7 @@ labels:
       - rke2-tech-ops
   version:
     values:
-      - "1.3.0.0"
+      - "1.4.0.0"
 
 blueprint_labels:
   env:

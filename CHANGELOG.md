@@ -5,6 +5,63 @@ the catalog revision to upload each entry point as (see the README): the
 multi-node blueprint (`rke2_tech_ops_multi-node.yaml`) and the standalone
 blueprint (`rke2_tech_ops.yaml`) share it.
 
+## 1.4.0.0 - unreleased
+
+An update can upgrade a running RKE2 cluster, one Kubernetes minor at a time, in both
+entry points. Same input and capability names as 1.3.0.0, except two hidden inputs that
+were removed and one that is new. Updating a 1.3.0.0 deployment to it with the same
+version changes nothing on the VMs.
+
+### Both
+
+- Added: **RKE2 Version**, **Script URL** and **Offline Binary Configuration Secret** can
+  change in an update. A newer RKE2 Version upgrades the whole cluster with the
+  installer's `upgrade both` (system-upgrade-controller, servers first, one node at a
+  time). Before it starts, the server takes an etcd snapshot named
+  `pre-upgrade-<version>`; afterwards the update checks that every node runs the new
+  version, is `Ready` and schedulable, and names the nodes that aren't.
+- Added: the update refuses, before it changes anything, a lower version (a patch
+  included), more than one Kubernetes minor at once (it names the version to go to
+  first), an air-gapped upgrade without a private registry, and an upgrade with an
+  installer older than `v2.1.0`. Preview lists the change or the reason it would be
+  refused.
+- Added: an air-gapped deployment upgrades from a new offline package, selected by a
+  new Offline Binary Configuration Secret in the same update. With images pushed at
+  install, the update pushes the new package's images to the registry first.
+- Added: the deployment records the version each node runs, the installer and the
+  snapshot (`rke2_facts`), and an update compares the request with them, not with the
+  form.
+- Added: hidden input `upgrade_wait_timeout` (default 3600 seconds): how long the
+  upgrade waits for every node.
+- Fixed: a reinstall or Heal with a different RKE2 Version than the node runs used to
+  run the installer, which refused and pointed to `upgrade`. It now stops with
+  "Nothing was changed" before anything runs.
+- Changed: new clusters get RKE2 `v1.36.8+rke2r1` (was `v1.36.6+rke2r1`), with the same
+  installer, `v2.1.0`.
+- Removed: the hidden inputs `offline_binary_url` and `offline_binary_access_user`. The
+  offline package's URL and user are read from the Offline Binary Configuration Secret
+  directly, so a new secret takes effect in an update.
+
+### Multi-node
+
+- Added: node `cluster_upgrade`, which runs the upgrade on CP1 after every other node of
+  the cluster.
+- Added: with three control planes and the ingress controller off, an upgrade from 1.35
+  to 1.36 first adds `rke2-traefik` to `disable:` in each server's
+  `/etc/rancher/rke2/config.yaml` (the old file is kept as `config.yaml.pre-traefik`).
+  Without it, each server would start Traefik on ports 80 and 443 when it reaches 1.36.
+- Added: an update that changes the RKE2 version and a VM's size or disks is refused;
+  run them as two updates.
+
+### Standalone
+
+- Added: the upgrade runs from the deployment with Install Task `install` or `install
+  push`. A `join` deployment can then be updated to the same version: it checks that
+  its node runs it and records it, and refuses any other version. Other tasks refuse a
+  version change (create a new deployment).
+- Changed: `update_logic.py` replaces `no_drift.py`, and the new `rke2_upgrade.sh` runs
+  the upgrade.
+
 ## 1.3.0.0 - 2026-12-14
 
 VMs that move between the nodes of a DDPC cluster, RKE2 1.36 with Traefik, and any

@@ -28,6 +28,26 @@ It also warns, at the start of an update, when an app deployed on a VM will
 block it (see force_warnings). Warnings never fail the update.
 
 The same script runs as check_drift, update and create (ctx.operation.name).
+
+Since 1.4.0.0 it also handles RKE2 upgrades, for update_checks and other nodes
+(ctx.node.id):
+
+- update_checks refuses a version the cluster can't take (lower, more than one
+  Kubernetes minor ahead, air-gapped without a registry, an installer older
+  than v2.1.0), and a version change together with a VM change.
+- env_precheck (CP1): drift when, air-gapped, the version or the offline
+  package's secret changes (its update downloads the package again), or online
+  when Script URL changes.
+- install_app (CP1) and install_cp (CP2-3): drift when the cluster has the
+  ingress off and more than one control plane and goes from 1.35 or older to
+  1.36 or later: their update adds rke2-traefik to 'disable:'
+  (ingress_off_prep.sh), before the upgrade runs.
+- cluster_upgrade: drift when the cluster needs work (a new version, a new
+  installer, nothing recorded yet); its update runs rke2_upgrade.sh on CP1.
+  postupdate checks the recorded result.
+
+The version logic reads the update record (old inputs overlaid with the inputs
+the update sent: right in preview too) and cluster_upgrade's rke2_facts.
 """
 import os
 import re
@@ -291,14 +311,311 @@ def force_warnings(client, children):
     return warnings
 
 
+# --- RKE2 versions: the same in tech-ops/scripts/update_logic.py (tests/test_update_logic.py checks).
+
+# The version to name for each minor when an update has to go through it first:
+# the ones this release was tested with.
+STEP_VERSIONS = {35: "v1.35.12+rke2r1", 36: "v1.36.8+rke2r1"}
+
+
+def rke2(value):
+    """'v1.36.8+rke2r1' -> (1, 36, 8, 1); a Kubernetes 'v1.36.8' -> (1, 36, 8, 0). None if it isn't one."""
+    match = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)(?:\+rke2r(\d+))?", str(value or "").strip())
+    if not match:
+        return None
+    return tuple(int(part or 0) for part in match.groups())
+
+
+def step_name(minor):
+    return STEP_VERSIONS.get(minor) or f"the newest v1.{minor} release"
+
+
+def version_problem(asked, low, high):
+    """Why a cluster whose nodes run versions low to high can't go to asked; None if it can.
+    Forward only (a lower patch included), and one Kubernetes minor at a time."""
+    want, lo, hi = rke2(asked), rke2(low), rke2(high)
+    if not want:
+        return f"RKE2 Version {asked} isn't a version such as {STEP_VERSIONS[36]}."
+    if hi and want < hi:
+        return (f"The cluster runs {high} and {asked} is older. RKE2 doesn't go back a version, and an update "
+                f"never does it (see the README, Going back). Update again with {high} or later.")
+    if lo and want[1] > lo[1] + 1:
+        steps = ", then ".join(step_name(m) for m in range(lo[1] + 1, want[1]))
+        return (f"{asked} is more than one Kubernetes minor version ahead of the {low} the cluster runs, and "
+                f"skipping one can leave the cluster unable to start. Update to {steps} first, then to {asked}: "
+                f"one update for each minor version.")
+    return None
+
+
+def going_back(asked, facts):
+    """True when asked is the version the cluster ran before its last upgrade,
+    recorded with the snapshot. After the cluster was restored from that snapshot
+    (README, Going back), such an update only records it: the VM checks that every
+    node runs it, and refuses otherwise, changing nothing."""
+    before = (facts or {}).get("previous")
+    return bool(before) and rke2(before) is not None and rke2(asked) == rke2(before)
+
+# --- end of the shared part
+
+
+DEFAULT_SCRIPT_URL = ("https://github.com/Chubtoad5/rke2-installer/releases/download/"
+                      "v2.1.0/rke2_installer.sh")
+MIN_UPGRADE_INSTALLER = (2, 1, 0)
+DEFAULTS = {"offline_mode": False, "install_ingress": True, "number_of_control_plane": 1}
+
+
+def installer_release(url):
+    """The version of a GitHub release asset URL of rke2_installer.sh, or None."""
+    match = re.search(r"/releases/download/v?(\d+)\.(\d+)\.(\d+)/rke2_installer\.sh$", str(url or ""))
+    return tuple(int(p) for p in match.groups()) if match else None
+
+
+def text(ver):
+    return ".".join(str(part) for part in ver)
+
+
+def setting(values, name):
+    """An input's value, with the blueprint default for a null or missing one."""
+    value = (values or {}).get(name)
+    return DEFAULTS.get(name) if value is None else value
+
+
+def desired_state(deployment_inputs, record):
+    """Old inputs overlaid with the inputs the update sent; the deployment's inputs without an update."""
+    if not record:
+        return dict(deployment_inputs or {})
+    values = dict(record.get("old_inputs") or {})
+    values.update(record.get("new_inputs") or {})
+    return values
+
+
+def airgapped(want):
+    return bool(setting(want, "offline_mode"))
+
+
+def running(facts, old):
+    """(lowest, highest) version the cluster runs: the recorded ones, or before
+    anything was recorded (a deployment from 1.3.0.0) the stored input."""
+    facts = facts or {}
+    low = facts.get("version") or setting(old, "rke2_version")
+    return low, facts.get("highest") or low
+
+
+def version_changes(want, old, facts):
+    """The version this update moves to, or None."""
+    asked = setting(want, "rke2_version")
+    if not asked:
+        return None
+    if facts:
+        nodes = facts.get("nodes") or {}
+        if facts.get("version") == asked and all(v == asked for v in nodes.values()):
+            return None
+        return asked
+    return asked if asked != setting(old, "rke2_version") else None
+
+
+def installer_moves(want, old, facts):
+    url = setting(want, "script_url")
+    if airgapped(want) or not url:
+        return False
+    before = (facts or {}).get("installer_url") or setting(old, "script_url")
+    return url != before
+
+
+def package_moves(want, old):
+    return airgapped(want) and (setting(want, "offline_binary_secret") != setting(old, "offline_binary_secret")
+                                or setting(want, "rke2_version") != setting(old, "rke2_version"))
+
+
+def upgrade_installer(want, facts):
+    url = setting(want, "script_url")
+    if not facts or (url and url != facts.get("installer_url")):
+        return installer_release(url)
+    return installer_release(f"/releases/download/v{facts.get('installer_version')}/rke2_installer.sh")
+
+
+def version_refusals(want, old, facts):
+    """Reasons the cluster can't take this update's version or installer. Each one leaves it unchanged."""
+    reasons = []
+    target = version_changes(want, old, facts)
+    if target and not going_back(target, facts):
+        low, high = running(facts, old)
+        problem_ = version_problem(target, low, high)
+        if problem_:
+            reasons.append(problem_)
+        elif airgapped(want) and not setting(want, "registry_url"):
+            reasons.append(
+                "An air-gapped cluster upgrades through a private registry: each node pulls the new RKE2 from it. "
+                "This deployment has none (Registry URL is empty), and the registry can't be added by an update. "
+                "Upgrading without one isn't supported by this version (README, Upgrading RKE2).")
+        elif not airgapped(want):
+            inst = upgrade_installer(want, facts)
+            if inst and inst < MIN_UPGRADE_INSTALLER:
+                reasons.append(
+                    f"An upgrade needs rke2-installer v{text(MIN_UPGRADE_INSTALLER)} or later, which refuses a "
+                    f"skipped minor version and keeps a turned-off ingress off, and this update would run "
+                    f"v{text(inst)}. Set Script URL to {DEFAULT_SCRIPT_URL} (this version's default), in this "
+                    f"update or before it.")
+    release = installer_release(setting(want, "script_url"))
+    if installer_moves(want, old, facts) and release and release < MIN_UPGRADE_INSTALLER:
+        reasons.append(f"Script URL is rke2-installer v{text(release)}, and an update runs only "
+                       f"v{text(MIN_UPGRADE_INSTALLER)} or later. Use {DEFAULT_SCRIPT_URL}, this version's default.")
+    return reasons
+
+
+def ingress_prep_needed(want, old, facts):
+    """More than one control plane, the ingress off, and a step from 1.35 or older to 1.36 or later."""
+    target = version_changes(want, old, facts)
+    if not target or version_refusals(want, old, facts):
+        return False
+    if int(setting(want, "number_of_control_plane") or 1) < 2 or setting(want, "install_ingress"):
+        return False
+    low, _high = running(facts, old)
+    lo, to = rke2(low), rke2(target)
+    return bool(lo and to and lo[1] < 36 <= to[1])
+
+
+def upgrade_drift(node, want, old, facts):
+    """{item: why} for what this node's update has to do. Empty: nothing."""
+    if version_refusals(want, old, facts):
+        return {}
+    if node == "env_precheck":
+        if package_moves(want, old):
+            return {"offline_package": "the update downloads and extracts the offline package again"}
+        if installer_moves(want, old, facts):
+            return {"script_url": "changed: the update downloads that installer"}
+        return {}
+    if node in ("install_app", "install_cp"):
+        if ingress_prep_needed(want, old, facts):
+            return {"ingress": "the ingress is off and 1.36 brings Traefik: the update adds rke2-traefik to "
+                              "'disable:' on this server before the upgrade"}
+        return {}
+    if node == "cluster_upgrade":
+        found = {}
+        if not facts:
+            found["state"] = ("not recorded yet (a deployment from an earlier version): the update records it, "
+                              "and changes nothing else unless the version changes too")
+        target = version_changes(want, old, facts)
+        if target:
+            found["rke2_version"] = ((f"{target}: recorded after going back with the snapshot (README, Going back); "
+                                     f"every node must run it already, and nothing is changed")
+                                     if going_back(target, facts) else f"{running(facts, old)[0]} -> {target}")
+        if installer_moves(want, old, facts):
+            found["installer"] = "Script URL changed: the update records the new installer"
+        return found
+    return {}
+
+
+def postupdate_problems(want, facts):
+    if not facts:
+        return ["The update didn't record the cluster's state (rke2_facts)."]
+    asked = setting(want, "rke2_version")
+    behind = sorted(name for name, ver in (facts.get("nodes") or {}).items() if ver != asked)
+    if facts.get("version") != asked or behind:
+        return [f"The cluster runs {facts.get('version') or 'an unknown version'}, not {asked}"
+                + (f" (behind: {', '.join(behind)})." if behind else ".")]
+    return []
+
+
+def read_state(client):
+    """(want, old, facts) for this execution."""
+    record = None
+    if ctx.workflow_id == "update":
+        update_id = (client.executions.get(ctx.execution_id).parameters or {}).get("update_id")
+        if update_id:
+            record = client.deployment_updates.get(update_id, _include=["old_inputs", "new_inputs"])
+    deployment_inputs = None
+    if not record:
+        deployment_inputs = client.deployments.get(ctx.deployment.id, _include=["inputs"]).inputs
+    want = desired_state(deployment_inputs, record)
+    old = dict(record.get("old_inputs") or {}) if record else dict(want)
+    if ctx.node.id == "cluster_upgrade":
+        facts = ctx.instance.runtime_properties.get("rke2_facts")
+    else:
+        found = client.node_instances.list(deployment_id=ctx.deployment.id, node_id="cluster_upgrade")
+        facts = (found[0].runtime_properties or {}).get("rke2_facts") if found else None
+    return want, old, (dict(facts) if facts else None)
+
+
+def vms_changing(client, children):
+    """VMs whose vCPUs, memory or disks this update changes."""
+    several = int(inputs.get("control_planes") or 1) > 1
+    vms = {vm["name"]: vm for vm in inputs.get("vms") or [] if vm.get("name")}
+    cp1 = next(iter(vms), None)
+    found = []
+    for name, applied in applied_configs(client, children).items():
+        want = vms.get(name)
+        if not want:
+            continue
+        if want.get("role") == "control_plane":
+            if name != cp1:
+                continue
+            size = None if several else inputs.get("cp_profile")
+        else:
+            size = inputs.get("ag_profile")
+        if vm_changes(want, size, applied):
+            found.append(name)
+    return found
+
+
+def upgrade_node(node, op):
+    """check_drift and postupdate of the nodes other than update_checks."""
+    try:
+        want, old, facts = read_state(get_rest_client())
+    except Exception as err:  # API not reachable: rke2_upgrade.sh checks again on the VM
+        ctx.logger.warning(f"{node}: could not read this update ({err}); no change from here")
+        if op == "check_drift":
+            ctx.returns(None)
+        return
+    if op == "check_drift":
+        items = upgrade_drift(node, want, old, facts)
+        for name, why in items.items():
+            ctx.logger.info(f"{node}: {name}: {why}")
+        ctx.returns({"resource_id": node, "diff_count": len(items), "diff": items} if items else None)
+        return
+    if op == "postupdate" and node == "cluster_upgrade":
+        problems = postupdate_problems(want, facts)
+        if problems:
+            raise NonRecoverableError("The cluster isn't as requested after the update: " + " ".join(problems))
+        ctx.logger.info("cluster_upgrade: the cluster is as requested")
+        return
+    ctx.logger.info(f"{node}: {op}: nothing to do")
+
+
 def main():
     op = ctx.operation.name.split(".")[-1]
+    if ctx.node.id != "update_checks":
+        upgrade_node(ctx.node.id, op)
+        return
     reason = None
     try:
         client = get_rest_client()
         if updating(client):  # not install, nor the check_drift workflow
             children = vm_deployments(client)
-            reason = problem(client, children)
+            want, old, facts = read_state(client)
+            reasons = version_refusals(want, old, facts)
+            vm_reason = problem(client, children)
+            if vm_reason:
+                reasons.append(vm_reason)
+            target = version_changes(want, old, facts)
+            if target and not reasons:
+                changing = vms_changing(client, children)
+                if changing:
+                    reasons.append(
+                        f"This update changes the RKE2 version and also {', '.join(changing)}. A VM that restarts "
+                        f"for a resize while the upgrade restarts RKE2 node by node can stall either one, so they "
+                        f"go in separate updates: set the VMs back to their current sizes and upgrade, then resize "
+                        f"in another update. Nothing was changed.")
+            if op == "check_drift" and target and not reasons and going_back(target, facts):
+                ctx.logger.warning(
+                    f"update checks: recording {target} after going back with the snapshot. The update checks "
+                    f"that every node runs it and changes nothing; it refuses if a node still runs a newer version.")
+            elif op == "check_drift" and target and not reasons:
+                ctx.logger.warning(
+                    f"update checks: upgrading the cluster from {running(facts, old)[0]} to {target}. Each node is "
+                    f"cordoned and restarts RKE2 in turn, servers first; pods keep running. An etcd snapshot is "
+                    f"saved first, and the update doesn't go back by itself (README, Upgrading RKE2).")
+            reason = " ".join(reasons) or None
             if not reason:
                 try:
                     reason = mgmt_nic_risks(client, children)

@@ -40,7 +40,7 @@ SCALE = "multi-node/vm/scale_definitions.yaml"
 UNQUOTED = {"OFFLINE_MODE", "ENABLE_CIS", "MAX_PODS", "INSTALL_INGRESS", "INSTALL_SERVICELB",
             "INSTALL_LOCAL_PATH_PROVISIONER", "INSTALL_DNS_UTILITY", "CONTROL_PLANE_TAINT", "DEBUG",
             "RKE2_FORCE_ONLINE", "PUSH_SAVE_VELERO", "PUSH_SAVE_MONITORING", "MONITORING_LOKI_PORT",
-            "MONITORING_PROMETHEUS_PORT", "UPLOAD_OFFLINE_PACKAGE", "ROLE", "PUSH_IMAGES"}
+            "MONITORING_PROMETHEUS_PORT", "UPLOAD_OFFLINE_PACKAGE", "ROLE", "PUSH_IMAGES", "UPGRADE_WAIT_TIMEOUT"}
 
 SCRIPT_NODES = [
     (STANDALONE, "env_precheck", "create"), (STANDALONE, "install_app", "create"),
@@ -50,6 +50,10 @@ SCRIPT_NODES = [
     (SCALE, "cp_env_precheck", "create"), (SCALE, "install_cp", "create"), (SCALE, "install_cp", "stop"),
     (SCALE, "cp_env_postcheck", "create"), (SCALE, "ag_env_precheck", "create"),
     (SCALE, "install_ag", "create"), (SCALE, "install_ag", "stop"), (SCALE, "ag_env_postcheck", "create"),
+    # The update steps of an RKE2 upgrade (1.4.0.0).
+    (STANDALONE, "env_precheck", "update"), (STANDALONE, "install_app", "update"),
+    (BASE, "env_precheck", "update"), (BASE, "install_app", "update"), (SCALE, "install_cp", "update"),
+    (SCALE, "cluster_upgrade", "create"), (SCALE, "cluster_upgrade", "update"),
 ]
 
 
@@ -90,6 +94,37 @@ class DefinitionsTests(unittest.TestCase):
                            (SCALE, "install_ag")]:
             names = set(process(op(nodes(path)[node], "stop")))
             self.assertTrue({"RKE2_DATA", "KUBELET_DATA", "PVC_DATA", "INSTALL_LOCAL_PATH_PROVISIONER"} <= names)
+
+    def test_upgrade_steps(self):
+        """The upgrade runs from the server that installed the cluster, and no VM step
+        of an install or a join reinstalls RKE2 in an update."""
+        self.assertEqual(op(nodes(STANDALONE)["install_app"], "update")["inputs"]["script_path"],
+                         "tech-ops/scripts/rke2_upgrade.sh")
+        self.assertEqual(op(nodes(SCALE)["cluster_upgrade"], "update")["inputs"]["script_path"],
+                         "multi-node/scripts/rke2_upgrade.sh")
+        for path, node in [(BASE, "install_app"), (SCALE, "install_cp")]:
+            self.assertEqual(op(nodes(path)[node], "update")["inputs"]["script_path"],
+                             "multi-node/scripts/ingress_off_prep.sh")
+        self.assertNotIn("update", nodes(SCALE)["install_ag"]["interfaces"]["dell.interfaces.lifecycle"])
+        env = process(op(nodes(SCALE)["cluster_upgrade"], "update"))
+        self.assertEqual(env["JOIN_TOKEN"], {"concat": ["'", "", "'"]})
+        expression = env["RUN_ARG"]["concat"][1]["jmespath"][0]
+        found = {args: jmespath.search(expression, list(args)) for args in
+                 ((True, "reg:443"), (True, ""), (False, "reg:443"), (True, None), (False, None))}
+        self.assertEqual({(True, "reg:443"): "install push", (True, ""): "install", (False, "reg:443"): "install",
+                          (True, None): "install", (False, None): "install"}, found)
+        # It runs after every other node of the cluster.
+        targets = {r["target"] for r in nodes(SCALE)["cluster_upgrade"]["relationships"]}
+        self.assertEqual({"env_postcheck", "cp_env_postcheck", "ag_env_postcheck"}, targets)
+
+    def test_package_secret_read_directly(self):
+        """An update that selects another package secret changes its URL and user too."""
+        for path, node in [(STANDALONE, "env_precheck"), (BASE, "env_precheck"), (SCALE, "cp_env_precheck")]:
+            env = process(op(nodes(path)[node], "create"))
+            for name, key in (("OFFLINE_BINARY_URL", "binary_image_url"),
+                              ("OFFLINE_BINARY_USER", "binary_image_access_user")):
+                self.assertEqual({"get_secret": [{"get_input": "offline_binary_secret"}, key]},
+                                 env[name]["concat"][1], (path, node, name))
 
     def test_postchecks_sudo(self):
         # Standalone runs as the VM user, so ~ is where the installer left the save package.
@@ -202,6 +237,17 @@ class InputPatternTests(unittest.TestCase):
                     if not spec.get("hidden"):
                         with self.subTest(input=name, file=path):
                             self.assertIn(name, groups[spec["display"]["group"]]["inputs"])
+
+    def test_updatable(self):
+        """What an update can change (1.4.0.0): the version, the package secret, Script URL
+        and the wait; multi-node also the VMs' sizes and disks and the utility revision."""
+        standalone = {"rke2_version", "offline_binary_secret", "script_url", "upgrade_wait_timeout"}
+        for path, extra in (("tech-ops/inputs.yaml", set()), ("multi-node/deploy_inputs.yaml", None)):
+            found = {name for name, spec in inputs(path).items() if spec.get("allow_update")}
+            if extra is None:
+                self.assertTrue(standalone <= found, path)
+            else:
+                self.assertEqual(standalone, found, path)
 
     def test_pin(self):
         for path in ("tech-ops/inputs.yaml", "multi-node/deploy_inputs.yaml"):

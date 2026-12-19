@@ -1,9 +1,10 @@
 dsl_definitions:
 
-  # For the nodes that only do something when the deployment is installed: they
-  # never drift, so an update never re-runs the installer or its checks.
-  no_drift: &no_drift
-    implementation: tech-ops/scripts/no_drift.py
+  # Update logic on the orchestrator, with no SSH: the guard (update_checks),
+  # the drift checks, and install_app's postupdate. See
+  # tech-ops/scripts/update_logic.py.
+  update_logic: &update_logic
+    implementation: tech-ops/scripts/update_logic.py
     executor: central_deployment_agent
 
 # The fabric plugin passes process.env as unquoted `export NAME=value`, so every
@@ -109,6 +110,65 @@ dsl_definitions:
     hide_output: { get_input: hide_log_output }
     proxy_settings: *vm_proxy_settings
 
+  env_precheck_op: &env_precheck_op
+    implementation: fabric.fabric_plugin.tasks.run_script
+    inputs:
+      script_path: tech-ops/scripts/env_precheck.sh
+      process:
+        env:
+          OFFLINE_MODE: { get_input: offline_mode }
+          # Read from the secret here, not through hidden inputs: an update that
+          # selects another secret (a new package) changes them too.
+          OFFLINE_BINARY_URL: { concat: ["'", { get_secret: [ { get_input: offline_binary_secret }, binary_image_url ] }, "'"] }
+          OFFLINE_BINARY_USER: { concat: ["'", { get_secret: [ { get_input: offline_binary_secret }, binary_image_access_user ] }, "'"] }
+          OFFLINE_BINARY_PASSWORD: { concat: ["'", { get_secret: [ { get_input: offline_binary_secret }, binary_image_access_token ] }, "'"] }
+          SCRIPT_URL: { concat: ["'", { jmespath: ["[0] || ''", [{ get_input: script_url }]] }, "'"] }
+      fabric_env: *vm_fabric_env
+      hide_output: { get_input: hide_log_output }
+      proxy_settings: *vm_proxy_settings
+      non_recoverable_error_exit_codes: [1]
+
+  # The settings both rke2_app.sh (create) and rke2_upgrade.sh (update) read.
+  app_env: &app_env
+    <<: *rke2_env
+    RUN_ARG: *install_task
+    OFFLINE_MODE: { get_input: offline_mode }
+    SCRIPT_URL: { concat: ["'", { jmespath: ["[0] || ''", [{ get_input: script_url }]] }, "'"] }
+    TLS_SAN: { concat: ["'", { jmespath: ["[0] || ''", [{ get_input: tls_san }]] }, "'"] }
+    JOIN_MODE: { concat: ["'", { jmespath: ["[0] || ''", [{ get_input: join_mode }]] }, "'"] }
+    JOIN_SERVER: { concat: ["'", { jmespath: ["[0] || ''", [{ get_input: join_server }]] }, "'"] }
+    JOIN_TOKEN: { concat: ["'", { jmespath: ["[0] || ''", [{ get_input: join_token }]] }, "'"] }
+    REG_URL: { concat: ["'", { jmespath: ["[0] || ''", [{ get_input: registry_url }]] }, "'"] }
+    REG_USER: { concat: ["'", { jmespath: ["[0] || ''", [{ get_input: registry_access_user }]] }, "'"] }
+    REG_PASS: { concat: ["'", { get_secret: [ { get_input: registry_secret }, password ] }, "'"] }
+    UPGRADE_WAIT_TIMEOUT: { get_input: upgrade_wait_timeout }
+
+  rke2_app_op: &rke2_app_op
+    executor: central_deployment_agent
+    implementation: fabric.fabric_plugin.tasks.run_script
+    inputs:
+      script_path: tech-ops/scripts/rke2_app.sh
+      process:
+        env: *app_env
+      hide_output: { get_input: hide_log_output }
+      proxy_settings: *vm_proxy_settings
+      fabric_env: *vm_fabric_env
+      non_recoverable_error_exit_codes: [1]
+
+  # Upgrades the cluster (Install Task install or install push), or records
+  # the version a joined node runs. See tech-ops/scripts/rke2_upgrade.sh.
+  rke2_upgrade_op: &rke2_upgrade_op
+    executor: central_deployment_agent
+    implementation: fabric.fabric_plugin.tasks.run_script
+    inputs:
+      script_path: tech-ops/scripts/rke2_upgrade.sh
+      process:
+        env: *app_env
+      hide_output: { get_input: hide_log_output }
+      proxy_settings: *vm_proxy_settings
+      fabric_env: *vm_fabric_env
+      non_recoverable_error_exit_codes: [1]
+
 node_templates:
 
   vm_info:
@@ -124,6 +184,24 @@ node_templates:
           implementation: fabric.fabric_plugin.tasks.run_script
           inputs: *get_vm_info_inputs
 
+  # Refuses an update RKE2 can't take (a lower version, a minor version
+  # skipped, an air-gapped cluster without a registry, a version change on a
+  # deployment that doesn't run RKE2, an installer too old): the reasons are
+  # its drift, and its update raises with them. Its create raises too, which is
+  # what runs when "Run automatic reinstall" reinstalls it. The other nodes
+  # report no drift for a refused change, so they leave the cluster alone.
+  update_checks:
+    type: dell.nodes.Root
+    interfaces:
+      dell.interfaces.lifecycle:
+        create: *update_logic
+        check_drift: *update_logic
+        update: *update_logic
+        postupdate: *update_logic
+    relationships:
+      - type: dell.relationships.depends_on
+        target: vm_info
+
   # A failed script exits 1 and isn't retried: a retry of install_app would
   # re-run the installer for a long time.
   env_precheck:
@@ -131,56 +209,34 @@ node_templates:
     interfaces:
       dell.interfaces.lifecycle:
         precreate: *vm_node
-        create:
-          implementation: fabric.fabric_plugin.tasks.run_script
-          inputs:
-            script_path: tech-ops/scripts/env_precheck.sh
-            process:
-              env:
-                OFFLINE_MODE: { get_input: offline_mode }
-                OFFLINE_BINARY_URL: { concat: ["'", { jmespath: ["[0] || ''", [{ get_input: offline_binary_url }]] }, "'"] }
-                OFFLINE_BINARY_USER: { concat: ["'", { jmespath: ["[0] || ''", [{ get_input: offline_binary_access_user }]] }, "'"] }
-                OFFLINE_BINARY_PASSWORD: { concat: ["'", { get_secret: [ { get_input: offline_binary_secret }, binary_image_access_token ] }, "'"] }
-                SCRIPT_URL: { concat: ["'", { jmespath: ["[0] || ''", [{ get_input: script_url }]] }, "'"] }
-            fabric_env: *vm_fabric_env
-            hide_output: { get_input: hide_log_output }
-            proxy_settings: *vm_proxy_settings
-            non_recoverable_error_exit_codes: [1]
-        check_drift: *no_drift
+        create: *env_precheck_op
+        # Drift when Script URL changes, or air-gapped when the version or the
+        # package's secret changes: update downloads the installer or the
+        # offline package again.
+        check_drift: *update_logic
+        preupdate: *vm_node
+        update: *env_precheck_op
     relationships:
        - type: dell.relationships.depends_on
-         target: vm_info
+         target: update_checks
 
-  # Runs the installer for the Install Task (tech-ops/scripts/rke2_app.sh);
-  # stop uninstalls RKE2 only when the deployment is uninstalled
-  # (tech-ops/scripts/rke2_stop.sh).
+  # Runs the installer for the Install Task (tech-ops/scripts/rke2_app.sh),
+  # and in an update the upgrade (tech-ops/scripts/rke2_upgrade.sh). Outside
+  # the install workflow RKE2's version is kept; stop uninstalls RKE2 only when
+  # the deployment is uninstalled (tech-ops/scripts/rke2_stop.sh).
   install_app:
     type: dell.nodes.Root
     interfaces:
       dell.interfaces.lifecycle:
         precreate: *vm_node
-        create:
-          executor: central_deployment_agent
-          implementation: fabric.fabric_plugin.tasks.run_script
-          inputs:
-            script_path: tech-ops/scripts/rke2_app.sh
-            process:
-              env:
-                <<: *rke2_env
-                RUN_ARG: *install_task
-                OFFLINE_MODE: { get_input: offline_mode }
-                TLS_SAN: { concat: ["'", { jmespath: ["[0] || ''", [{ get_input: tls_san }]] }, "'"] }
-                JOIN_MODE: { concat: ["'", { jmespath: ["[0] || ''", [{ get_input: join_mode }]] }, "'"] }
-                JOIN_SERVER: { concat: ["'", { jmespath: ["[0] || ''", [{ get_input: join_server }]] }, "'"] }
-                JOIN_TOKEN: { concat: ["'", { jmespath: ["[0] || ''", [{ get_input: join_token }]] }, "'"] }
-                REG_URL: { concat: ["'", { jmespath: ["[0] || ''", [{ get_input: registry_url }]] }, "'"] }
-                REG_USER: { concat: ["'", { jmespath: ["[0] || ''", [{ get_input: registry_access_user }]] }, "'"] }
-                REG_PASS: { concat: ["'", { get_secret: [ { get_input: registry_secret }, password ] }, "'"] }
-            hide_output: { get_input: hide_log_output }
-            proxy_settings: *vm_proxy_settings
-            fabric_env: *vm_fabric_env
-            non_recoverable_error_exit_codes: [1]
-        check_drift: *no_drift
+        create: *rke2_app_op
+        # Drift when the cluster needs work: a new version, a new installer, or
+        # nothing recorded yet. See tech-ops/scripts/update_logic.py.
+        check_drift: *update_logic
+        preupdate: *vm_node
+        update: *rke2_upgrade_op
+        # Fails the update if the cluster isn't on the version asked afterwards.
+        postupdate: *update_logic
         prestop: *vm_node
         stop:
           executor: central_deployment_agent
@@ -219,7 +275,8 @@ node_templates:
             hide_output: { get_input: hide_log_output }
             proxy_settings: *vm_proxy_settings
             non_recoverable_error_exit_codes: [1]
-        check_drift: *no_drift
+        # No drift: an upgrade changes no capability.
+        check_drift: *update_logic
     relationships:
        - type: dell.relationships.depends_on
          target: install_app
