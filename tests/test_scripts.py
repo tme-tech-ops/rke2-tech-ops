@@ -696,9 +696,10 @@ esac
 # kubectl get nodes: $STUB_DIR/nodes.after once the fake installer ran an upgrade, nodes.before until then.
 KUBECTL_STUB = r'''#!/bin/sh
 # system-upgrade jobs: $STUB_DIR/jobs (name=Failed status=plan lines); a delete is noted in $STUB_DIR/deleted,
-# a plan touched in $STUB_DIR/touched.
+# a plan touched in $STUB_DIR/touched. Plans' last results: $STUB_DIR/plans (name=reason lines).
 case " $* " in
   *" annotate plan "*) echo "$*" >> "$STUB_DIR/touched"; exit 0 ;;
+  *" get plans "*) cat "$STUB_DIR/plans" 2>/dev/null; exit 0 ;;
   *" delete job "*) echo "$*" >> "$STUB_DIR/deleted"; : > "$STUB_DIR/jobs"; exit 0 ;;
   *" jobs "*) cat "$STUB_DIR/jobs" 2>/dev/null; exit 0 ;;
 esac
@@ -806,6 +807,29 @@ class UpgradeTests(unittest.TestCase):
         # No snapshot recorded from before: the one saved now says what it holds.
         self.assertIn("resume-upgrade-v1.36.8-rke2r1-node1-", facts["snapshot"])
         self.assertIn("not as it was before the upgrade", self.bed.read("log"))
+
+    def test_a_failed_plan_is_touched_when_its_job_is_gone(self):
+        # SUC deleted the failed job after its TTL: only the plan's status says it failed.
+        self.nodes(["s1=" + V36, "a1=" + V36 + "=True=true"], ["s1=" + V36, "a1=" + V36])
+        (self.bed.dir / "plans").write_text("server-plan=\nagent-plan=JobFailed\n")
+        self.assertEqual(0, self.run_it(SHELLS[0], CTX_READ_rke2_facts_previous=V35))
+        self.assertEqual(["upgrade", "both", V36], self.bed.args())
+        touched = self.bed.read("touched")
+        self.assertIn("annotate plan agent-plan", touched)
+        self.assertNotIn("server-plan", touched)
+        self.assertEqual([], self.facts()["unfinished"])
+
+    def test_an_upgrade_run_again_touches_the_failed_plans_once(self):
+        # Behind and cordoned, as after a run whose jobs ran out of time: each failed plan is touched once.
+        self.nodes(["s1=" + V35 + "=True=true", "a1=" + V35], ["s1=" + V36, "a1=" + V36])
+        (self.bed.dir / "jobs").write_text("apply-server-plan-on-s1-with-x=True=server-plan\n")
+        (self.bed.dir / "plans").write_text("server-plan=JobFailed\nagent-plan=JobFailed\n")
+        self.assertEqual(0, self.run_it(SHELLS[0]))
+        self.assertEqual(["upgrade", "both", V36], self.bed.args())
+        touched = self.bed.read("touched").splitlines()
+        self.assertEqual(1, sum("annotate plan server-plan" in t for t in touched))
+        self.assertEqual(1, sum("annotate plan agent-plan" in t for t in touched))
+        self.assertIn("Still cordoned from an earlier run: s1", self.bed.read("log"))
 
     def test_resuming_keeps_the_snapshot_from_before(self):
         # The server is already on the target: a new snapshot would hold the half-upgraded cluster.

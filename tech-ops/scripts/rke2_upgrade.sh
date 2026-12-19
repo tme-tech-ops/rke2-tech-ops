@@ -160,7 +160,13 @@ failed_jobs() {
     k -n system-upgrade get jobs -o jsonpath='{range .items[*]}{.metadata.name}={.status.conditions[?(@.type=="Failed")].status}={.metadata.labels.upgrade\.cattle\.io/plan}{"\n"}{end}' 2>/dev/null \
         | awk -F= '$2 == "True" { print $1, $3 }'
 }
-if [ -z "$behind" ] && { [ -n "$not_ready" ] || [ -n "$cordoned" ]; } && [ -n "$(failed_jobs)" ]; then
+# failed_plans: plans whose last job failed. SUC deletes a finished job after
+# its TTL (15 minutes by default), so the plan's status is what's left of it.
+failed_plans() {
+    k -n system-upgrade get plans -o jsonpath='{range .items[*]}{.metadata.name}={.status.conditions[?(@.type=="Complete")].reason}{"\n"}{end}' 2>/dev/null \
+        | awk -F= '$2 == "JobFailed" { print $1 }'
+}
+if [ -z "$behind" ] && { [ -n "$not_ready" ] || [ -n "$cordoned" ]; } && [ -n "$(failed_jobs)$(failed_plans)" ]; then
     # Every node runs the version, but the last upgrade stopped on some of them:
     # run it again below, so SUC redoes those nodes and uncordons them.
     log "Every node runs RKE2 ${target}, but the last upgrade didn't finish on:${not_ready}${cordoned}. Finishing it."
@@ -240,19 +246,28 @@ fi
 # ---------------------------------------------------------------- 5. upgrade
 # SUC doesn't make a new job for a plan whose job failed until the plan itself
 # changes, so touch the plan too (seen with SUC v0.21: the deleted job wasn't
-# made again in 25 minutes; touching the plan made it at once).
+# made again in 25 minutes; touching the plan made it at once). The failed job
+# may be gone already (SUC's job TTL), and then only the plan's status says so.
 gave_up=$(failed_jobs)
+retry=$(failed_plans)
 while read -r job plan; do
     [ -n "$job" ] || continue
-    k -n system-upgrade delete job "$job" >/dev/null 2>&1 || { warn "Couldn't delete the failed system-upgrade job ${job}."; continue; }
-    if [ -n "$plan" ] && k -n system-upgrade annotate plan "$plan" "rke2-tech-ops/retried-at=$(date +%s)" --overwrite >/dev/null 2>&1; then
-        log "Deleted system-upgrade job ${job}, which had failed, and asked for plan ${plan} again, so that its node is upgraded again."
+    if k -n system-upgrade delete job "$job" >/dev/null 2>&1; then
+        log "Deleted system-upgrade job ${job}, which had failed."
     else
-        warn "Deleted system-upgrade job ${job}, which had failed, but couldn't touch its plan${plan:+ ${plan}}: SUC may not upgrade its node again until the plan changes."
+        warn "Couldn't delete the failed system-upgrade job ${job}."
     fi
+    [ -z "$plan" ] || retry="${retry} ${plan}"
 done <<EOF
 ${gave_up}
 EOF
+for plan in $(printf '%s\n' $retry | sort -u); do
+    if k -n system-upgrade annotate plan "$plan" "rke2-tech-ops/retried-at=$(date +%s)" --overwrite >/dev/null 2>&1; then
+        log "Asked for system-upgrade plan ${plan} again: its last job failed, and system-upgrade-controller doesn't retry it by itself."
+    else
+        warn "Couldn't touch system-upgrade plan ${plan}, whose last job failed: system-upgrade-controller may not upgrade its nodes again until the plan changes."
+    fi
+done
 set -- upgrade both "$target"
 shown="upgrade both ${target}"
 if [ -n "$reg_url" ]; then

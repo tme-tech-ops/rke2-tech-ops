@@ -211,11 +211,12 @@ deployment with Install Task `install` or `install push`.
   version.
 - **If it fails**, the update names the nodes that aren't upgraded, aren't Ready or are still
   cordoned, and the snapshot. The cluster keeps running, partly upgraded. Fix the cause and run the
-  same update again: the nodes already upgraded are skipped. A node that was down for a while can be
-  left on the new version but cordoned, because system-upgrade-controller gave up on it: the same
-  update deletes the failed upgrade job and touches its plan, so system-upgrade-controller redoes
-  that node, which uncordons it. A failed update
-  keeps the new input values.
+  same update again: the nodes already upgraded are skipped. A node whose upgrade job ran out of
+  time is left cordoned, on the new version or still on the old one, and system-upgrade-controller
+  doesn't try it again by itself. That happens when the node was down for a while, or when pulling
+  the upgrade image took longer than the job's 15 minutes. The same update deletes any failed
+  upgrade job still there and touches the plans whose last job failed, so system-upgrade-controller
+  redoes those nodes, which uncordons them. A failed update keeps the new input values.
 - **Automatic reinstall** can't hide a failed upgrade. Once an upgrade has failed with "Run
   automatic reinstall", DAP reinstalls the standalone `install` deployment's node in that update
   and in every later one, instead of running its update step. So in an update, while a node is
