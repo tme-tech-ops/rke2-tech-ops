@@ -152,7 +152,7 @@ record_facts() {
     [ "$task" = join ] && role=join
     ctx instance runtime-properties rke2_facts "@$(printf '{"version": "%s", "highest": "%s", "nodes": {"%s": "%s"}, "role": "%s", "installer_version": "%s", "installer_url": "%s", "offline_mode": %s, "registry": "%s", "snapshot": ""}' \
         "$ver" "$ver" "$(json_text "$(hostname)")" "$ver" "$role" "$(json_text "${installer#v}")" "$(json_text "$url")" \
-        "$([ "$offline_mode" = "true" ] && echo true || echo false)" "$(json_text "$reg_url")")"
+        "$([ "$offline_mode" = "true" ] && echo true || echo false)" "$(json_text "$reg_url")")" >/dev/null
 }
 
 # A reinstall during an update ("Run automatic reinstall", after a failed upgrade)
@@ -162,7 +162,6 @@ record_facts() {
 if [ "$workflow" != "install" ] && runs_rke2; then
     have=$(node_version) || have=""
     if [ -n "$have" ] && [ "$have" != "$(value "${RKE2_VERSION:-}")" ]; then
-        record_facts || true
         fail "This node runs RKE2 ${have} and the form says $(value "${RKE2_VERSION:-}"): a reinstall or Heal keeps RKE2's version, and only an update's upgrade step changes it. Nothing was changed. Run the same update again once the cause above is fixed."
     fi
 fi
@@ -208,6 +207,8 @@ rc=$?
 # the installer for a long time.
 [ "$rc" -eq 0 ] || fail "rke2_installer.sh ${shown} failed with exit code ${rc}."
 log "rke2_installer.sh ${shown} completed."
-if runs_rke2; then
+# Only at install: a reinstall or Heal sees this node alone, and would replace
+# what the upgrade recorded for the whole cluster (rke2_upgrade.sh).
+if [ "$workflow" = "install" ] && runs_rke2; then
     record_facts || ctx logger warning "RKE2 is installed, but its version couldn't be recorded. The next update records it."
 fi

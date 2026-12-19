@@ -903,9 +903,11 @@ class ReinstallKeepsTheVersionTests(unittest.TestCase):
         self.assertIn("a reinstall or Heal keeps RKE2's version", self.bed.read("log"))
         self.assertEqual(0, self.bed.run(SHELLS[0], "tech-ops/scripts/rke2_app.sh", dict(base, RKE2_STUB_VERSION=V36), workflow="heal"))
         self.assertEqual(["install"], self.bed.args())
-        self.assertIn('"version": "v1.36.8+rke2r1"', self.bed.read("props"))
-        # The install workflow isn't guarded: the installer decides there.
+        # A reinstall or Heal sees one node: it leaves the cluster's recorded facts alone.
+        self.assertNotIn("rke2_facts", self.bed.read("props"))
+        # The install workflow isn't guarded: the installer decides there, and the facts are recorded.
         self.assertEqual(0, self.bed.run(SHELLS[0], "tech-ops/scripts/rke2_app.sh", base, workflow="install"))
+        self.assertIn('"version": "v1.35.12+rke2r1"', self.bed.read("props"))
 
     def test_multi_node(self):
         base = {"ROLE": "agent", "RKE2_VERSION": V36, "RKE2_STUB_VERSION": V35, "JOIN_SERVER": "10.0.0.1",

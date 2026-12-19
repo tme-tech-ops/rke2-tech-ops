@@ -107,7 +107,7 @@ record_facts() {
         "$(json_text "$low")" "$(json_text "$high")" "$entries" "${2:-server}" "$(json_text "$installer")" \
         "$(json_text "$script_url")" "$([ "$offline_mode" = "true" ] && echo true || echo false)" \
         "$(json_text "$reg_url")" "$(json_text "$snapshot")" "$(json_text "${3-$previous}")")
-    ctx instance runtime-properties rke2_facts "@${facts}"
+    ctx instance runtime-properties rke2_facts "@${facts}" >/dev/null
 }
 
 # ---------------------------------------------------------------- join
