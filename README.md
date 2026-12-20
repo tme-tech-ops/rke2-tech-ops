@@ -198,9 +198,10 @@ deployment with Install Task `install` or `install push`.
      with internet access, with the new RKE2 Version and the cluster's CNI, Velero and monitoring
      versions.
   2. Put it on the file server and create a `binary_configuration` secret for it.
-  3. If the deployment didn't push images at install (standalone Install Task `install`,
-     multi-node Push Images off), push the package to the registry with a standalone `push`
-     deployment. Otherwise the update pushes them.
+  3. Standalone, and multi-node with Push Images off: push the new version's images to the
+     registry with a standalone `push` deployment, on a VM that reaches both the internet and the
+     registry. A standalone deployment never pushes at install (Airgapped Mode hides Install
+     Task). Multi-node with Push Images on: the update pushes them from the package.
   4. Update with the new RKE2 Version and the new secret in **Offline Binary Configuration
      Secret** together.
 
