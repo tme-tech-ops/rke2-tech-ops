@@ -166,3 +166,46 @@ class MgmtNicRisksTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RefusedUpdateNoteTests(unittest.TestCase):
+    """A refused multi-node update says which VMs DAP still changes (Spec 09 Q6)."""
+
+    def reasons(self, refusals, changing, target="v1.36.8+rke2r1"):
+        ns = load(["refusal_reasons", "still_changed_note"])
+        calls = []
+
+        def vms_changing(client, children):
+            calls.append(1)
+            return list(changing)
+
+        class Ctx:
+            class logger:
+                warning = staticmethod(lambda msg: None)
+
+        ns.update(vm_deployments=lambda c: {}, read_state=lambda c: ({}, {}, {}),
+                  version_refusals=lambda w, o, f: list(refusals), problem=lambda c, ch: None,
+                  version_changes=lambda w, o, f: target, vms_changing=vms_changing,
+                  mgmt_nic_risks=lambda c, ch: None, ctx=Ctx)
+        return ns["refusal_reasons"](None)[0], len(calls)
+
+    def test_refused_with_an_agent_resize_says_dap_still_resizes_it(self):
+        reasons, _ = self.reasons(["older version"], ["ag1"])
+        self.assertEqual(2, len(reasons))
+        self.assertIn("DAP still applies this update's VM changes to ag1", reasons[1])
+        self.assertIn("no RKE2 step runs", reasons[1])
+
+    def test_version_with_a_resize_is_refused_once_and_named(self):
+        reasons, calls = self.reasons([], ["ag1", "cp1"])
+        self.assertIn("No RKE2 step runs.", reasons[0])
+        self.assertNotIn("Nothing was changed", reasons[0])
+        self.assertIn("to ag1, cp1:", reasons[1])
+        self.assertEqual(1, calls)  # looked up once
+
+    def test_refused_without_a_vm_change_adds_nothing(self):
+        reasons, _ = self.reasons(["older version"], [])
+        self.assertEqual(["older version"], reasons)
+
+    def test_not_refused_adds_nothing(self):
+        reasons, _ = self.reasons([], [], target=None)
+        self.assertEqual([], reasons)

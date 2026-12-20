@@ -167,7 +167,7 @@ def problem(client, children):
         cp_names = [vm["name"] for vm in vms if vm.get("role") == "control_plane"]
         changed = profile_changes(inputs.get("cp_profile") or {}, cp_names, applied)
         if changed:
-            kept = ("The VMs were not changed" if cp1_keeps_sizes(client) else
+            kept = ("The control planes keep their sizes" if cp1_keeps_sizes(client) else
                     "CP2-3 were not changed; this cluster was created before 1.2, so CP1 "
                     "follows the profile (one restart, quorum kept)")
             reasons.append(
@@ -179,7 +179,7 @@ def problem(client, children):
     found = shrinks(requested, applied)
     if found:
         reasons.append("Disks can only grow (the Endpoint refuses to shrink them): " + "; ".join(found)
-                       + ". The VMs were not changed; update again with sizes at least as large as now.")
+                       + ". The Endpoint refuses a smaller disk; update again with sizes at least as large as now.")
     return " ".join(reasons) or None
 
 
@@ -581,6 +581,17 @@ def vms_changing(client, children):
     return found
 
 
+def still_changed_note(names):
+    """What a refused update still does: DAP updates a VM whose sizes or disks come from the inputs (the agents,
+    and CP1's disks) whatever update_checks says. Only the RKE2 steps stay still."""
+    if not names:
+        return None
+    return (f"DAP still applies this update's VM changes to {', '.join(names)}: they are resized or get their disks "
+            f"changed, and restart, while no RKE2 step runs. With an app deployed on such a VM, DAP refuses that "
+            f"instead and the update fails after about 20 minutes. To keep a VM as it is, set its sizes and disks "
+            f"back before you run the update again.")
+
+
 def refusal_reasons(client):
     """Why this update can't go ahead (an empty list if it can), with what it was read from. update_checks says why;
     every other node asks the same, because DAP runs their update steps even when update_checks fails."""
@@ -591,6 +602,7 @@ def refusal_reasons(client):
     if vm_reason:
         reasons.append(vm_reason)
     target = version_changes(want, old, facts)
+    changing = None
     if target and not reasons:
         changing = vms_changing(client, children)
         if changing:
@@ -598,7 +610,14 @@ def refusal_reasons(client):
                 f"This update changes the RKE2 version and also {', '.join(changing)}. A VM that restarts "
                 f"for a resize while the upgrade restarts RKE2 node by node can stall either one, so they "
                 f"go in separate updates: set the VMs back to their current sizes and upgrade, then resize "
-                f"in another update. Nothing was changed.")
+                f"in another update. No RKE2 step runs.")
+    if reasons:
+        try:
+            note = still_changed_note(vms_changing(client, children) if changing is None else changing)
+            if note:
+                reasons.append(note)
+        except Exception as err:  # can't tell which VMs DAP changes: the refusal stands without it
+            ctx.logger.warning(f"update checks: could not check which VMs this update changes ({err})")
     if not reasons:
         try:
             risk = mgmt_nic_risks(client, children)

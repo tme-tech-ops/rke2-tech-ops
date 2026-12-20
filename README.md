@@ -230,9 +230,15 @@ deployment with Install Task `install` or `install push`.
 - **Separate updates (multi-node).** An update that changes the RKE2 version and a VM's size or
   disks is refused: a VM that restarts for a resize while the upgrade restarts RKE2 node by node
   can stall either one.
-- **A refused update changes nothing.** When the update checks refuse an update (they say why on
+- **A refused update runs no RKE2 step.** When the update checks refuse an update (they say why on
   `update_checks`), no node of the deployment runs its update step: neither the upgrade, nor the
   installer download, nor the Traefik line in `config.yaml`.
+- **A refused multi-node update can still resize a VM.** The agents' sizes and disks, and CP1's
+  disks, go to the VM deployments straight from the inputs, and DAP updates those whatever the
+  update checks say. In a refused update that also changes them, those VMs are still resized or
+  get their disks changed, and restart; the refusal names them. With an app deployed on such a VM,
+  DAP refuses that instead and the update fails after about 20 minutes. To keep a VM as it is, set
+  its sizes and disks back before you run the update again. The control planes' sizes are kept.
 
 ### Going back
 
@@ -506,7 +512,7 @@ What an update can change:
 | Control Plane vCPUs, Memory Size | up or down, **one control plane only** | The VM restarts; the Kubernetes API is down until it is back. With three control planes the update is refused ("This cluster has 3 control planes ...") and the VMs stay as they are: they would restart together and etcd would lose its quorum. |
 | Control Plane OS Disk Size | grow only, one control plane only | As above. A smaller size is refused ("Disks can only grow"). |
 | Agent Node vCPUs, Memory Size | up or down | Applies to every agent. The agents restart, possibly at the same time, so their workloads restart. |
-| Agent Node OS Disk Size | grow only | A smaller size is refused ("Disks can only grow") and the VMs stay as they are. |
+| Agent Node OS Disk Size | grow only | A smaller size is refused ("Disks can only grow"); the Endpoint refuses it too. |
 | Add Disks, Additional Virtual Disks (CP1 and agents) | add, grow, remove | Removing a disk (or unticking Add Disks) deletes it and its data. The guest doesn't partition or mount the disks. The Endpoint may restart the VM for a disk change. CP2-3's disks are fixed, so with three control planes at most one (CP1) restarts for a disk change. |
 | Utility VM Blueprint Revision | a newer revision of the same major version | Upload that revision first. |
 | RKE2 Version | up, one Kubernetes minor at a time | Upgrades every node: see [Upgrading RKE2](#upgrading-rke2). Not together with a VM change. |
@@ -518,8 +524,9 @@ and agents, VM names and hostnames, OS image and type, network settings, the
 registry, offline mode, the add-on versions, the disk controller and device
 passthrough. Changing those needs a new deployment (scaling is planned).
 
-- **Keep "Run automatic reinstall" unchecked.** The refusals above leave the VMs
-  as they are, but with automatic reinstall any failed step of the update, even
+- **Keep "Run automatic reinstall" unchecked.** The refusals above leave the control
+  planes as they are (see [A refused multi-node update can still resize a VM](#upgrading-rke2)
+  for the agents), but with automatic reinstall any failed step of the update, even
   a passing error on the orchestrator, makes it delete and recreate that VM
   instead of failing the update. A recreated VM is a new, empty cluster node.
 - **Reinstalling an install node keeps the cluster.** A reinstall list, Heal or

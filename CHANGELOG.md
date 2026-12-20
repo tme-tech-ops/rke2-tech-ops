@@ -53,6 +53,10 @@ version changes nothing on the VMs.
   the RKE2 version and a VM's size upgraded RKE2 although it was refused. Now every
   node's drift check asks the same question, a refused update gets no drift on them,
   and the upgrade, the installer download and the Traefik step check it again first.
+- Changed: a refused multi-node update names the VMs DAP still changes in it. DAP
+  updates the VM deployments itself, so an agent's sizes or disks, or CP1's disks,
+  changed in a refused update are still applied, and those VMs restart; only the RKE2
+  steps stay still (README, Upgrading RKE2).
 - Changed: new clusters get RKE2 `v1.36.8+rke2r1` (was `v1.36.6+rke2r1`), with the same
   installer, `v2.1.0`.
 - Removed: the hidden inputs `offline_binary_url` and `offline_binary_access_user`. The
