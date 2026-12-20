@@ -5,7 +5,7 @@ the catalog revision to upload each entry point as (see the README): the
 multi-node blueprint (`rke2_tech_ops_multi-node.yaml`) and the standalone
 blueprint (`rke2_tech_ops.yaml`) share it.
 
-## 1.4.0.0 - unreleased
+## 1.4.0.0 - 2026-12-20
 
 An update can upgrade a running RKE2 cluster, one Kubernetes minor at a time, in both
 entry points. Same input and capability names as 1.3.0.0, except two hidden inputs that
@@ -26,8 +26,9 @@ version changes nothing on the VMs.
   installer older than `v2.1.0`. Preview lists the change or the reason it would be
   refused.
 - Added: an air-gapped deployment upgrades from a new offline package, selected by a
-  new Offline Binary Configuration Secret in the same update. With images pushed at
-  install, the update pushes the new package's images to the registry first.
+  new Offline Binary Configuration Secret in the same update. Multi-node with Push
+  Images on, the update pushes the new package's images to the registry first;
+  otherwise a standalone `push` deployment pushes them before the update.
 - Added: the deployment records the version each node runs, the installer and the
   snapshot (`rke2_facts`), and an update compares the request with them, not with the
   form.
