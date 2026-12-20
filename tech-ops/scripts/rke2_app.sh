@@ -132,6 +132,61 @@ case "$task" in
         ;;
 esac
 
+# The rke2 binary this node runs, if any, and its version.
+rke2_bin() {
+    for b in /usr/local/bin/rke2 /opt/rke2/bin/rke2 /usr/bin/rke2; do
+        [ -x "$b" ] && { printf '%s' "$b"; return 0; }
+    done
+    command -v rke2
+}
+node_version() { b=$(rke2_bin) && "$b" --version 2>/dev/null | awk '/^rke2 version/ { print $3; exit }'; }
+json_text() { printf '%s' "$1" | sed 's/[\\"]/\\&/g'; }
+# The tasks that put RKE2 on this VM, and record its version for the update logic (update_logic.py).
+runs_rke2() { case "$task" in install|"install push"|join) return 0 ;; esac; return 1; }
+record_facts() {
+    ver=$(node_version) || ver=""
+    [ -n "$ver" ] || return 1
+    url=""
+    [ "$offline_mode" = "true" ] || url="$(value "${SCRIPT_URL:-}")"
+    role=server
+    [ "$task" = join ] && role=join
+    ctx instance runtime-properties rke2_facts "@$(printf '{"version": "%s", "highest": "%s", "nodes": {"%s": "%s"}, "role": "%s", "installer_version": "%s", "installer_url": "%s", "offline_mode": %s, "registry": "%s", "snapshot": ""}' \
+        "$ver" "$ver" "$(json_text "$(hostname)")" "$ver" "$role" "$(json_text "${installer#v}")" "$(json_text "$url")" \
+        "$([ "$offline_mode" = "true" ] && echo true || echo false)" "$(json_text "$reg_url")")" >/dev/null
+}
+
+# In an update, "Run automatic reinstall" reinstalls a server whose upgrade
+# failed, and from then on every update reinstalls it instead of running its
+# update step (DAP updates only installed node instances). A reinstall alone
+# would report the update as done while other nodes are behind, down or
+# cordoned; so when the cluster isn't finished, run the upgrade step here: it
+# finishes the upgrade, or fails and says why.
+if [ "$workflow" = "update" ] && { [ "$task" = install ] || [ "$task" = "install push" ]; } && [ -n "$(node_version)" ]; then
+    data="$(value "${RKE2_DATA:-}")"
+    case "$data" in ""|default) data=/var/lib/rancher/rke2 ;; esac
+    want="$(value "${RKE2_VERSION:-}")"
+    unfinished=$(sudo env KUBECONFIG=/etc/rancher/rke2/rke2.yaml "$data/bin/kubectl" get nodes --request-timeout=20s \
+        -o jsonpath='{range .items[*]}{.metadata.name}={.status.nodeInfo.kubeletVersion}={.status.conditions[?(@.type=="Ready")].status}={.spec.unschedulable}{"\n"}{end}' 2>/dev/null \
+        | awk -F= -v want="$want" 'NF >= 3 && ($2 != want || $3 != "True" || $4 == "true") { printf " %s(%s, Ready=%s%s)", $1, $2, $3, ($4 == "true" ? ", cordoned" : "") }')
+    if [ -n "$unfinished" ]; then
+        log "The cluster isn't on ${want} everywhere, or not every node is Ready and schedulable:${unfinished}. This reinstall runs the update's upgrade step instead."
+        up=$(ctx download-resource tech-ops/scripts/rke2_upgrade.sh 2>/dev/null) && [ -f "$up" ] \
+            || fail "Couldn't fetch the upgrade step (tech-ops/scripts/rke2_upgrade.sh) from the blueprint. Nothing was changed."
+        RUN_ARG="$task" REG_URL="$reg_url" REG_USER="$reg_user" REG_PASS="$reg_pass" OFFLINE_MODE="$offline_mode" \
+            exec sh "$up"
+    fi
+fi
+# A reinstall during an update ("Run automatic reinstall", after a failed upgrade)
+# or a Heal never changes RKE2's version: the update's own step does
+# (rke2_upgrade.sh). Here the installer would refuse it with a message that
+# points to its own upgrade command, so say what to do instead.
+if [ "$workflow" != "install" ] && runs_rke2; then
+    have=$(node_version) || have=""
+    if [ -n "$have" ] && [ "$have" != "$(value "${RKE2_VERSION:-}")" ]; then
+        fail "This node runs RKE2 ${have} and the form says $(value "${RKE2_VERSION:-}"): a reinstall or Heal keeps RKE2's version, and only an update's upgrade step changes it. Nothing was changed. Run the same update again once the cause above is fixed."
+    fi
+fi
+
 cd ~ || fail "No home directory."
 [ -x ./rke2_installer.sh ] || fail "~/rke2_installer.sh is missing: env_precheck didn't put it there."
 # An offline package holds one version of everything. Installers before v2.1.0 don't
@@ -173,3 +228,9 @@ rc=$?
 # the installer for a long time.
 [ "$rc" -eq 0 ] || fail "rke2_installer.sh ${shown} failed with exit code ${rc}."
 log "rke2_installer.sh ${shown} completed."
+# A join deployment's record is its own node, always. A server's covers the
+# whole cluster, so only its install records it here: a reinstall or Heal sees
+# this node alone, and would replace what the upgrade recorded (rke2_upgrade.sh).
+if runs_rke2 && { [ "$task" = join ] || [ "$workflow" = "install" ]; }; then
+    record_facts || ctx logger warning "RKE2 is installed, but its version couldn't be recorded. The next update records it."
+fi

@@ -4,6 +4,9 @@ dsl_definitions:
   no_drift: &no_drift
     implementation: multi-node/scripts/no_drift.py
     executor: central_deployment_agent
+  upgrade_logic: &upgrade_logic
+    implementation: multi-node/scripts/update_checks.py
+    executor: central_deployment_agent
 
   # Looks up the node a VM runs on, right before a step connects to it: on a
   # cluster the VM can move. Every node with a fabric operation needs it as
@@ -157,10 +160,48 @@ dsl_definitions:
 
   scale_precheck_env: &scale_precheck_env
     OFFLINE_MODE: { get_input: offline_mode }
-    OFFLINE_BINARY_URL: { concat: ["'", { jmespath: ["[0] || ''", [{ get_input: offline_binary_url }]] }, "'"] }
-    OFFLINE_BINARY_USER: { concat: ["'", { jmespath: ["[0] || ''", [{ get_input: offline_binary_access_user }]] }, "'"] }
+    OFFLINE_BINARY_URL: { concat: ["'", { get_secret: [ { get_input: offline_binary_secret }, binary_image_url ] }, "'"] }
+    OFFLINE_BINARY_USER: { concat: ["'", { get_secret: [ { get_input: offline_binary_secret }, binary_image_access_user ] }, "'"] }
     OFFLINE_BINARY_PASSWORD: { concat: ["'", { get_secret: [ { get_input: offline_binary_secret }, binary_image_access_token ] }, "'"] }
     SCRIPT_URL: { concat: ["'", { jmespath: ["[0] || ''", [{ get_input: script_url }]] }, "'"] }
+
+  # rke2_upgrade.sh on CP1: the cluster's settings without the join ones, the
+  # Install Task the upgrade reads (install push when CP1 pushed the images),
+  # and the wait.
+  upgrade_env: &upgrade_env
+    <<: *scale_rke2_env
+    JOIN_SERVER: { concat: ["'", "", "'"] }
+    JOIN_TOKEN: { concat: ["'", "", "'"] }
+    RUN_ARG:
+      concat:
+        - "'"
+        - jmespath:
+            - "([0] && [1] && 'install push') || 'install'"
+            - [{ get_input: push_images }, { get_input: registry_url }]
+        - "'"
+    OFFLINE_MODE: { get_input: offline_mode }
+    SCRIPT_URL: { concat: ["'", { jmespath: ["[0] || ''", [{ get_input: script_url }]] }, "'"] }
+    UPGRADE_WAIT_TIMEOUT: { get_input: upgrade_wait_timeout }
+
+  cluster_upgrade_op: &cluster_upgrade_op
+    executor: central_deployment_agent
+    implementation: fabric.fabric_plugin.tasks.run_script
+    inputs:
+      script_path: multi-node/scripts/rke2_upgrade.sh
+      process:
+        env: *upgrade_env
+      hide_output: { get_input: hide_log_output }
+      non_recoverable_error_exit_codes: [1]
+      proxy_settings:
+        auto_resolve: false
+        enable_socks5: false
+        target_id: { get_attribute: [SELF, proxy_target_id] }
+        target_ip: { get_attribute: [base_vm, capabilities, vm_name_id] }
+      fabric_env:
+        host_string: { get_attribute: [base_vm, capabilities, vm_name_id] }
+        user: { get_input: cp_1_vm_user_name }
+        key: { get_secret: { get_attribute: [base_vm, capabilities, vm_ssh_private_key] } }
+        port: 22
 
 # CP Scaling Group - Join as server
   cp_env_precheck_inputs: &cp_env_precheck_inputs
@@ -403,7 +444,26 @@ node_templates:
               user: { get_input: cp_1_vm_user_name }
               key: { get_secret: { get_attribute: [add_cp_vm, capabilities, vm_ssh_private_key] } }
               port: 22
-        check_drift: *no_drift
+        # Drift only when the ingress is off and the upgrade crosses 1.36:
+        # update keeps Traefik off on this server before CP1 runs the upgrade.
+        check_drift: *upgrade_logic
+        preupdate: *cp_vm_node
+        update:
+          implementation: fabric.fabric_plugin.tasks.run_script
+          inputs:
+            script_path: multi-node/scripts/ingress_off_prep.sh
+            non_recoverable_error_exit_codes: [1]
+            hide_output: { get_input: hide_log_output }
+            proxy_settings:
+              auto_resolve: false
+              enable_socks5: false
+              target_id: { get_attribute: [SELF, proxy_target_id] }
+              target_ip: { get_attribute: [add_cp_vm, capabilities, vm_name_id] }
+            fabric_env:
+              host_string: { get_attribute: [add_cp_vm, capabilities, vm_name_id] }
+              user: { get_input: cp_1_vm_user_name }
+              key: { get_secret: { get_attribute: [add_cp_vm, capabilities, vm_ssh_private_key] } }
+              port: 22
         prestop: *cp_vm_node
         stop:
           executor: central_deployment_agent
@@ -788,9 +848,35 @@ node_templates:
       - type: dell.relationships.depends_on
         target: env_postcheck
 
-  # Makes an update the VMs must not take (a smaller disk, or a control plane
-  # profile change with more than one control plane) fail with the reason,
-  # while the VMs stay as they are. See multi-node/scripts/update_checks.py.
+  # Upgrades the cluster from CP1 in an update, after every other node (so
+  # CP2-3 keep Traefik off first), and records what runs (rke2_facts). Its
+  # create does the same: at install it records the version, and on a
+  # deployment updated from 1.3.0.0 it is added by that update. See
+  # multi-node/scripts/rke2_upgrade.sh.
+  cluster_upgrade:
+    type: dell.nodes.Root
+    interfaces:
+      dell.interfaces.lifecycle:
+        precreate: *base_vm_node
+        create: *cluster_upgrade_op
+        check_drift: *upgrade_logic
+        preupdate: *base_vm_node
+        update: *cluster_upgrade_op
+        # Fails the update if the cluster isn't on the version asked afterwards.
+        postupdate: *upgrade_logic
+    relationships:
+      - type: dell.relationships.depends_on
+        target: env_postcheck
+      - type: dell.relationships.depends_on
+        target: cp_env_postcheck
+      - type: dell.relationships.depends_on
+        target: ag_env_postcheck
+
+  # Makes an update the VMs or the cluster must not take (a smaller disk, a
+  # control plane profile change with more than one control plane, an RKE2
+  # version the cluster can't take, a version change with a VM change) fail
+  # with the reason, while everything stays as it is. See
+  # multi-node/scripts/update_checks.py.
   update_checks:
     type: dell.nodes.Root
     interfaces:

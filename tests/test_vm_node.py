@@ -74,9 +74,9 @@ class LookupTests(unittest.TestCase):
 class BlueprintTests(unittest.TestCase):
     before = {"create": "precreate", "start": "precreate", "poststart": "precreate", "update": "preupdate", "stop": "prestop"}
     # The VM each node connects to; standalone nodes connect to the parent environment's.
-    files = {"tech-ops/definitions.yaml": (6, lambda node: None),
-             "multi-node/base_definitions.yaml": (4, lambda node: "base_vm"),
-             "multi-node/vm/scale_definitions.yaml": (9, lambda node: "add_cp_vm" if "cp" in node else
+    files = {"tech-ops/definitions.yaml": (8, lambda node: None),
+             "multi-node/base_definitions.yaml": (6, lambda node: "base_vm"),
+             "multi-node/vm/scale_definitions.yaml": (12, lambda node: "add_cp_vm" if "cp" in node else
                                                       "add_ag_vm" if "ag" in node else "base_vm")}
 
     def test_both_entry_points_have_the_same_script(self):

@@ -12,6 +12,13 @@ rm -f "$(dirname "$0")/env-$(basename "$0")"
 
 log() { ctx logger info "$1"; }
 fail() { ctx logger error "$1"; exit 1; }
+# A refused update changes nothing. update_checks says why, and this node's check_drift
+# recorded it in update_refused: DAP runs every node's update step even when update_checks fails.
+if [ "$(ctx workflow-id 2>/dev/null)" = update ]; then
+    refused=$(ctx instance runtime-properties update_refused 2>/dev/null) || refused=""
+    [ "$refused" != None ] || refused=""
+    [ -z "$refused" ] || fail "This update is refused, so this step changes nothing (update_checks says why): ${refused}"
+fi
 
 offline_mode=$(printf '%s' "${OFFLINE_MODE:-false}" | tr '[:upper:]' '[:lower:]')
 

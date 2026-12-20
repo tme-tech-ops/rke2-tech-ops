@@ -7,6 +7,12 @@ dsl_definitions:
     implementation: multi-node/scripts/no_drift.py
     executor: central_deployment_agent
 
+  # The update logic of an RKE2 upgrade, on the orchestrator: drift checks and
+  # cluster_upgrade's postupdate. See multi-node/scripts/update_checks.py.
+  upgrade_logic: &upgrade_logic
+    implementation: multi-node/scripts/update_checks.py
+    executor: central_deployment_agent
+
   # Looks up the node a VM runs on, right before a step connects to it: on a
   # cluster the VM can move. Every node with a fabric operation needs it as
   # precreate (create, poststart) and prestop (stop); proxy_settings then reads
@@ -40,8 +46,10 @@ dsl_definitions:
   # Puts the installer on a VM (env_precheck, cp_env_precheck, ag_env_precheck).
   precheck_env: &precheck_env
     OFFLINE_MODE: { get_input: offline_mode }
-    OFFLINE_BINARY_URL: { concat: ["'", { jmespath: ["[0] || ''", [{ get_input: offline_binary_url }]] }, "'"] }
-    OFFLINE_BINARY_USER: { concat: ["'", { jmespath: ["[0] || ''", [{ get_input: offline_binary_access_user }]] }, "'"] }
+    # Read from the secret here, not through hidden inputs: an update that
+    # selects another secret (a new package) changes them too.
+    OFFLINE_BINARY_URL: { concat: ["'", { get_secret: [ { get_input: offline_binary_secret }, binary_image_url ] }, "'"] }
+    OFFLINE_BINARY_USER: { concat: ["'", { get_secret: [ { get_input: offline_binary_secret }, binary_image_access_user ] }, "'"] }
     OFFLINE_BINARY_PASSWORD: { concat: ["'", { get_secret: [ { get_input: offline_binary_secret }, binary_image_access_token ] }, "'"] }
     SCRIPT_URL: { concat: ["'", { jmespath: ["[0] || ''", [{ get_input: script_url }]] }, "'"] }
 
@@ -50,6 +58,22 @@ dsl_definitions:
     script_path: multi-node/scripts/env_precheck.sh
     process:
       env: *precheck_env
+    non_recoverable_error_exit_codes: [1]
+    fabric_env:
+      host_string: { get_attribute: [base_vm, capabilities, vm_name_id] }
+      user: { get_input: cp_1_vm_user_name }
+      key: { get_secret: { get_attribute: [base_vm, capabilities, vm_ssh_private_key] } }
+      port: 22
+    hide_output: { get_input: hide_log_output }
+    proxy_settings:
+      auto_resolve: false
+      enable_socks5: false
+      target_id: { get_attribute: [SELF, proxy_target_id] }
+      target_ip: { get_attribute: [base_vm, capabilities, vm_name_id] }
+
+  # ingress_off_prep.sh on CP1 (install_app's update).
+  ingress_prep_inputs: &ingress_prep_inputs
+    script_path: multi-node/scripts/ingress_off_prep.sh
     non_recoverable_error_exit_codes: [1]
     fabric_env:
       host_string: { get_attribute: [base_vm, capabilities, vm_name_id] }
@@ -300,7 +324,14 @@ node_templates:
           implementation: fabric.fabric_plugin.tasks.run_script
           inputs:
             <<: *env_precheck_inputs
-        check_drift: *no_drift
+        # Drift when, air-gapped, the version or the package's secret changes,
+        # or online when Script URL changes: update downloads it again.
+        check_drift: *upgrade_logic
+        preupdate: *base_vm_node
+        update:
+          implementation: fabric.fabric_plugin.tasks.run_script
+          inputs:
+            <<: *env_precheck_inputs
     relationships:
        - type: dell.relationships.depends_on
          target: base_vm
@@ -333,7 +364,14 @@ node_templates:
               user: { get_input: cp_1_vm_user_name }
               key: { get_secret: { get_attribute: [base_vm, capabilities, vm_ssh_private_key] } }
               port: 22
-        check_drift: *no_drift
+        # Drift only when the ingress is off on more than one control plane and
+        # the upgrade crosses 1.36: update keeps Traefik off on this server.
+        # The upgrade itself is cluster_upgrade's (scale_definitions.yaml).
+        check_drift: *upgrade_logic
+        preupdate: *base_vm_node
+        update:
+          implementation: fabric.fabric_plugin.tasks.run_script
+          inputs: *ingress_prep_inputs
         prestop: *base_vm_node
         stop:
           executor: central_deployment_agent

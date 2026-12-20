@@ -20,7 +20,11 @@ STUBS = {
 case "$1" in
   logger) shift; printf '%s %s\n' "$1" "$2" >> "$STUB_DIR/log" ;;
   workflow-id) printf '%s\n' "${CTX_WORKFLOW:-install}" ;;
-  instance) printf '%s=%s\n' "$3" "$4" >> "$STUB_DIR/props" ;;
+  # download-resource <path>: the blueprint's file, copied where ctx would put it.
+  download-resource) cp "$CTX_RESOURCES/$2" "$STUB_DIR/dl-$(basename "$2")" && printf '%s\n' "$STUB_DIR/dl-$(basename "$2")" ;;
+  # A read (no value) prints CTX_READ_<property, dots as underscores>, like the recorded value.
+  instance) if [ $# -ge 4 ]; then printf '%s=%s\n' "$3" "$4" >> "$STUB_DIR/props"
+            else eval "printf '%s' \"\${CTX_READ_$(printf '%s' "$3" | tr '.' '_'):-}\""; fi ;;
 esac
 ''',
     "sudo": '#!/bin/sh\n[ "$1" = "-E" ] && shift\nexec "$@"\n',
@@ -81,7 +85,7 @@ class Bed:
         for f in ("args", "seen", "log", "props", "docker"):
             (self.dir / f).unlink(missing_ok=True)
         environ = {"PATH": f"{self.bin}:/usr/bin:/bin", "HOME": str(self.home), "STUB_DIR": str(self.dir),
-                   "CTX_WORKFLOW": workflow, "ACTIVE": active}
+                   "CTX_WORKFLOW": workflow, "ACTIVE": active, "CTX_RESOURCES": str(ROOT)}
         environ.update(settings)
         proc = subprocess.run([shell, str(copy)], env=environ, cwd=self.dir, capture_output=True, text=True)
         self.env_file_left = (workdir / ("env-" + copy.name)).exists()
@@ -675,3 +679,395 @@ class StandalonePostcheckTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# --- The upgrade (1.4.0.0) -------------------------------------------------------------------------
+
+V35, V36 = "v1.35.12+rke2r1", "v1.36.8+rke2r1"
+
+# rke2: its version from $RKE2_STUB_VERSION; etcd-snapshot save writes a file where RKE2 would.
+RKE2_STUB = r'''#!/bin/sh
+case "$1" in
+  --version) echo "rke2 version ${RKE2_STUB_VERSION} (abc123)"; echo "go version go1.25" ;;
+  etcd-snapshot) [ -n "${SNAPSHOT_FAILS:-}" ] && { echo "snapshot failed" >&2; exit 1; }
+                 mkdir -p "$4/server/db/snapshots" && : > "$4/server/db/snapshots/$6-node1-1766000000" ;;
+esac
+'''
+# kubectl get nodes: $STUB_DIR/nodes.after once the fake installer ran an upgrade, nodes.before until then.
+KUBECTL_STUB = r'''#!/bin/sh
+# system-upgrade jobs: $STUB_DIR/jobs (name=Failed status=plan lines); a delete is noted in $STUB_DIR/deleted,
+# a plan touched in $STUB_DIR/touched. Plans' last results: $STUB_DIR/plans (name=reason lines).
+case " $* " in
+  *" annotate plan "*) echo "$*" >> "$STUB_DIR/touched"; exit 0 ;;
+  *" get plans "*) cat "$STUB_DIR/plans" 2>/dev/null; exit 0 ;;
+  *" delete job "*) echo "$*" >> "$STUB_DIR/deleted"; : > "$STUB_DIR/jobs"; exit 0 ;;
+  *" jobs "*) cat "$STUB_DIR/jobs" 2>/dev/null; exit 0 ;;
+esac
+if grep -qx upgrade "$STUB_DIR/args" 2>/dev/null && [ -f "$STUB_DIR/nodes.after" ]; then
+  cat "$STUB_DIR/nodes.after"
+else
+  cat "$STUB_DIR/nodes.before"
+fi
+'''
+
+
+def node_lines(*nodes):
+    """'s1=v1.35.12+rke2r1' or 's1=v1.35.12+rke2r1=False=true' -> kubectl's line (Ready, schedulable by default)."""
+    out = []
+    for n in nodes:
+        parts = n.split("=") + ["True", ""][len(n.split("=")) - 2:]
+        out.append("=".join(parts[:4]))
+    return "\n".join(out) + "\n"
+
+
+class UpgradeTests(unittest.TestCase):
+    script = "tech-ops/scripts/rke2_upgrade.sh"
+
+    def setUp(self):
+        self.bed = Bed()
+        self.data = self.bed.dir / "rke2data"
+        (self.data / "bin").mkdir(parents=True)
+        (self.data / "bin/kubectl").write_text(KUBECTL_STUB)
+        (self.data / "bin/kubectl").chmod(0o755)
+        for name, body in (("rke2", RKE2_STUB), ("sleep", "#!/bin/sh\nexit 0\n")):
+            (self.bed.bin / name).write_text(body)
+            (self.bed.bin / name).chmod(0o755)
+
+    def tearDown(self):
+        self.bed.close()
+
+    def nodes(self, before, after=None):
+        (self.bed.dir / "nodes.before").write_text(node_lines(*before))
+        if after:
+            (self.bed.dir / "nodes.after").write_text(node_lines(*after))
+
+    def run_it(self, shell, version=V36, running=V35, **more):
+        settings = {"RUN_ARG": "install", "RKE2_VERSION": version, "RKE2_DATA": str(self.data),
+                    "RKE2_STUB_VERSION": running, "OFFLINE_MODE": "false",
+                    "SCRIPT_URL": "https://github.com/Chubtoad5/rke2-installer/releases/download/v2.1.0/rke2_installer.sh"}
+        settings.update(more)
+        return self.bed.run(shell, self.script, settings, workflow="update")
+
+    def facts(self):
+        line = [l for l in self.bed.read("props").splitlines() if l.startswith("rke2_facts=")][-1]
+        import json
+        return json.loads(line.split("=", 1)[1][1:])
+
+    def test_upgrade(self):
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                self.nodes(["s1=" + V35, "a1=" + V35], ["s1=" + V36, "a1=" + V36])
+                self.assertEqual(0, self.run_it(shell))
+                self.assertFalse(self.bed.env_file_left)
+                self.assertEqual(["upgrade", "both", V36], self.bed.args())
+                facts = self.facts()
+                self.assertEqual((V36, V36, {"s1": V36, "a1": V36}), (facts["version"], facts["highest"], facts["nodes"]))
+                self.assertIn("pre-upgrade-v1.36.8-rke2r1-node1-", facts["snapshot"])
+                self.assertIn("etcd snapshot saved", self.bed.read("log"))
+
+    def test_registry_and_wait(self):
+        self.nodes(["s1=" + V35], ["s1=" + V36])
+        self.assertEqual(0, self.run_it(SHELLS[0], REG_URL="reg.lab:443", REG_USER="admin", REG_PASS=AWKWARD,
+                                        UPGRADE_WAIT_TIMEOUT="900"))
+        self.assertEqual(["upgrade", "both", V36, "-registry", "reg.lab:443", "admin", AWKWARD], self.bed.args())
+        self.assertNotIn(AWKWARD, self.bed.read("log"))
+        self.assertIn("waiting up to 900s", self.bed.read("log"))
+
+    def test_nothing_to_do(self):
+        self.nodes(["s1=" + V36, "a1=" + V36])
+        self.assertEqual(0, self.run_it(SHELLS[0]))
+        self.assertEqual([], self.bed.args())
+        self.assertEqual(V36, self.facts()["version"])
+        self.assertFalse((self.data / "server").exists())  # no snapshot
+
+    def test_on_the_version_a_node_down_only_warns(self):
+        # Nothing to upgrade: recording doesn't need every node Ready.
+        self.nodes(["s1=" + V36, "a1=" + V36 + "=False", "a2=" + V36 + "=True=true"])
+        self.assertEqual(0, self.run_it(SHELLS[0]))
+        self.assertEqual([], self.bed.args())
+        self.assertEqual(V36, self.facts()["version"])
+        log = self.bed.read("log")
+        self.assertIn("aren't Ready: a1", log)
+        self.assertIn("cordoned (unschedulable): a2", log)
+
+    def test_finishing_an_upgrade_suc_gave_up_on(self):
+        # Every node on the version, one cordoned with a failed SUC job: run the upgrade again.
+        self.nodes(["s1=" + V36, "a1=" + V36 + "=True=true"], ["s1=" + V36, "a1=" + V36])
+        (self.bed.dir / "jobs").write_text("apply-agent-plan-on-a1-with-x=True=agent-plan\napply-server-plan-on-s1-with-x==server-plan\n")
+        self.assertEqual(0, self.run_it(SHELLS[0], CTX_READ_rke2_facts_previous=V35))
+        self.assertEqual(["upgrade", "both", V36], self.bed.args())
+        self.assertIn("apply-agent-plan-on-a1-with-x", self.bed.read("deleted"))
+        self.assertNotIn("apply-server-plan", self.bed.read("deleted"))
+        touched = self.bed.read("touched")  # SUC makes a new job only once the plan changes
+        self.assertIn("annotate plan agent-plan", touched)
+        self.assertNotIn("server-plan", touched)
+        facts = self.facts()
+        self.assertEqual((V35, []), (facts["previous"], facts["unfinished"]))
+        self.assertIn("didn't finish on:", self.bed.read("log"))
+        # No snapshot recorded from before: the one saved now says what it holds.
+        self.assertIn("resume-upgrade-v1.36.8-rke2r1-node1-", facts["snapshot"])
+        self.assertIn("not as it was before the upgrade", self.bed.read("log"))
+
+    def test_a_failed_plan_is_touched_when_its_job_is_gone(self):
+        # SUC deleted the failed job after its TTL: only the plan's status says it failed.
+        self.nodes(["s1=" + V36, "a1=" + V36 + "=True=true"], ["s1=" + V36, "a1=" + V36])
+        (self.bed.dir / "plans").write_text("server-plan=\nagent-plan=JobFailed\n")
+        self.assertEqual(0, self.run_it(SHELLS[0], CTX_READ_rke2_facts_previous=V35))
+        self.assertEqual(["upgrade", "both", V36], self.bed.args())
+        touched = self.bed.read("touched")
+        self.assertIn("annotate plan agent-plan", touched)
+        self.assertNotIn("server-plan", touched)
+        self.assertEqual([], self.facts()["unfinished"])
+
+    def test_an_upgrade_run_again_touches_the_failed_plans_once(self):
+        # Behind and cordoned, as after a run whose jobs ran out of time: each failed plan is touched once.
+        self.nodes(["s1=" + V35 + "=True=true", "a1=" + V35], ["s1=" + V36, "a1=" + V36])
+        (self.bed.dir / "jobs").write_text("apply-server-plan-on-s1-with-x=True=server-plan\n")
+        (self.bed.dir / "plans").write_text("server-plan=JobFailed\nagent-plan=JobFailed\n")
+        self.assertEqual(0, self.run_it(SHELLS[0]))
+        self.assertEqual(["upgrade", "both", V36], self.bed.args())
+        touched = self.bed.read("touched").splitlines()
+        self.assertEqual(1, sum("annotate plan server-plan" in t for t in touched))
+        self.assertEqual(1, sum("annotate plan agent-plan" in t for t in touched))
+        self.assertIn("Still cordoned from an earlier run: s1", self.bed.read("log"))
+
+    def test_resuming_keeps_the_snapshot_from_before(self):
+        # The server is already on the target: a new snapshot would hold the half-upgraded cluster.
+        before = "/data/server/db/snapshots/pre-upgrade-v1.36.8-rke2r1-s1-1765000000"
+        self.nodes(["s1=" + V36, "a1=" + V35], ["s1=" + V36, "a1=" + V36])
+        self.assertEqual(0, self.run_it(SHELLS[0], CTX_READ_rke2_facts_previous=V35,
+                                        CTX_READ_rke2_facts_snapshot=before))
+        self.assertEqual(["upgrade", "both", V36], self.bed.args())
+        self.assertFalse((self.data / "server").exists())  # no new snapshot
+        facts = self.facts()
+        self.assertEqual((before, V35), (facts["snapshot"], facts["previous"]))
+        self.assertIn("stays the one to go back to", self.bed.read("log"))
+
+    def test_unfinished_nodes_are_recorded(self):
+        # Cordoned without a failed job: nothing for the upgrade to do, but the facts say so.
+        self.nodes(["s1=" + V36, "a1=" + V36 + "=True=true", "a2=" + V36 + "=False"])
+        self.assertEqual(0, self.run_it(SHELLS[0]))
+        self.assertEqual([], self.bed.args())
+        self.assertEqual(["a1", "a2"], self.facts()["unfinished"])
+
+    def test_the_version_before_is_kept_for_going_back(self):
+        self.nodes(["s1=" + V35, "a1=" + V35], ["s1=" + V36, "a1=" + V36])
+        self.assertEqual(0, self.run_it(SHELLS[0]))
+        self.assertEqual(V35, self.facts()["previous"])
+        # A later update that upgrades nothing keeps it.
+        self.nodes(["s1=" + V36, "a1=" + V36])
+        snap = "/data/server/db/snapshots/pre-upgrade-v1.36.8-rke2r1-s1-1765000000"
+        self.assertEqual(0, self.run_it(SHELLS[0], CTX_READ_rke2_facts_previous=V35, CTX_READ_rke2_facts_snapshot=snap))
+        self.assertEqual((V35, snap), (self.facts()["previous"], self.facts()["snapshot"]))
+
+    def test_going_back_records_after_the_restore(self):
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                self.nodes(["s1=" + V35, "a1=" + V35])
+                self.assertEqual(0, self.run_it(shell, version=V35, CTX_READ_rke2_facts_previous=V35,
+                                                CTX_READ_rke2_facts_snapshot="/data/x/pre-upgrade-v1.36.8-rke2r1-s1-1"))
+                self.assertEqual([], self.bed.args())
+                facts = self.facts()
+                # Nothing to go back to any more: neither the version nor its snapshot.
+                self.assertEqual((V35, "", ""), (facts["version"], facts["previous"], facts["snapshot"]))
+                self.assertFalse((self.data / "server").exists())  # no snapshot
+
+    def test_going_back_before_the_restore_is_refused(self):
+        self.nodes(["s1=" + V36, "a1=" + V35])
+        self.assertEqual(1, self.run_it(SHELLS[0], version=V35, CTX_READ_rke2_facts_previous=V35))
+        self.assertEqual([], self.bed.args())
+        self.assertFalse((self.data / "server").exists())
+        log = self.bed.read("log")
+        self.assertIn("is older", log)
+        self.assertIn("s1(" + V36 + ")", log)
+        self.assertIn("Nothing was changed", log)
+
+    def test_refusals_change_nothing(self):
+        cases = {
+            "older": (dict(version="v1.35.10+rke2r1"), ["s1=" + V35]),
+            "more than one Kubernetes minor": (dict(running="v1.34.13+rke2r1"), ["s1=v1.34.13+rke2r1"]),
+            "aren't Ready": ({}, ["s1=" + V35, "a1=" + V35 + "=False"]),
+            "needs v2.1.0": ({}, ["s1=" + V35]),
+            "installed without one": (dict(OFFLINE_MODE="true", REG_URL="reg.lab:443", REG_USER="u", REG_PASS="p"), ["s1=" + V35]),
+            "doesn't run RKE2's upgrade": (dict(RUN_ARG="save"), ["s1=" + V35]),
+            "snapshot before the upgrade failed": (dict(SNAPSHOT_FAILS="1"), ["s1=" + V35]),
+        }
+        for why, (more, before) in cases.items():
+            with self.subTest(why=why):
+                self.bed.installer("2.0.0" if why == "needs v2.1.0" else "2.1.0")
+                self.nodes(before)
+                self.assertEqual(1, self.run_it(SHELLS[0], **more))
+                self.assertIn(why, self.bed.read("log"))
+                self.assertEqual([], self.bed.args())
+
+    def test_installer_failure(self):
+        self.nodes(["s1=" + V35, "a1=" + V35], ["s1=" + V36, "a1=" + V35])
+        self.assertEqual(1, self.run_it(SHELLS[0], FAKE_RC="1"))
+        log = self.bed.read("log")
+        self.assertIn("run the same update again", log)
+        self.assertIn("pre-upgrade-v1.36.8-rke2r1", log)
+        self.assertEqual({"s1": V36, "a1": V35}, self.facts()["nodes"])
+
+    def test_nodes_behind_after_the_upgrade(self):
+        self.nodes(["s1=" + V35, "a1=" + V35], ["s1=" + V36, "a1=" + V36 + "=True=true"])
+        self.assertEqual(1, self.run_it(SHELLS[0]))
+        self.assertIn("a1(v1.36.8+rke2r1, Ready=True, cordoned)", self.bed.read("log"))
+
+    def test_partly_upgraded_cluster_finishes(self):
+        self.nodes(["s1=" + V36, "a1=" + V35 + "=True=true"], ["s1=" + V36, "a1=" + V36])
+        self.assertEqual(0, self.run_it(SHELLS[0]))
+        self.assertEqual(["upgrade", "both", V36], self.bed.args())
+
+    def test_join_records_or_refuses(self):
+        for running, rc in ((V36, 0), (V35, 1)):
+            with self.subTest(running=running):
+                self.assertEqual(rc, self.run_it(SHELLS[0], RUN_ARG="join", running=running))
+                self.assertEqual([], self.bed.args())
+                facts = self.facts()
+                self.assertEqual(("join", running), (facts["role"], facts["version"]))
+        self.assertIn("doesn't upgrade its node", self.bed.read("log"))
+
+
+class IngressPrepTests(unittest.TestCase):
+    script = "multi-node/scripts/ingress_off_prep.sh"
+
+    def setUp(self):
+        self.bed = Bed()
+        self.cfg = self.bed.dir / "config.yaml"
+
+    def tearDown(self):
+        self.bed.close()
+
+    def test_adds_traefik_once(self):
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                self.cfg.write_text("cni: canal\ndisable:\n  - rke2-ingress-nginx\nwrite-kubeconfig-mode: 0600\n")
+                self.assertEqual(0, self.bed.run(shell, self.script, {"RKE2_CONFIG_FILE": str(self.cfg)}, workflow="update"))
+                self.assertEqual("cni: canal\ndisable:\n  - rke2-ingress-nginx\n  - rke2-traefik\nwrite-kubeconfig-mode: 0600\n",
+                                 self.cfg.read_text())
+                self.assertTrue(Path(str(self.cfg) + ".pre-traefik").exists())
+                self.assertEqual(0, self.bed.run(shell, self.script, {"RKE2_CONFIG_FILE": str(self.cfg)}, workflow="update"))
+                self.assertEqual(1, self.cfg.read_text().count("rke2-traefik"))
+
+    def test_ingress_on_is_left_alone(self):
+        self.cfg.write_text("cni: canal\n")
+        self.assertEqual(0, self.bed.run(SHELLS[0], self.script, {"RKE2_CONFIG_FILE": str(self.cfg)}, workflow="update"))
+        self.assertEqual("cni: canal\n", self.cfg.read_text())
+
+    def test_missing_config(self):
+        self.assertEqual(1, self.bed.run(SHELLS[0], self.script, {"RKE2_CONFIG_FILE": str(self.cfg)}, workflow="update"))
+
+
+class ReinstallKeepsTheVersionTests(unittest.TestCase):
+    """A reinstall or Heal never runs the install over a node that runs another version."""
+
+    def setUp(self):
+        self.bed = Bed()
+        (self.bed.bin / "rke2").write_text(RKE2_STUB)
+        (self.bed.bin / "rke2").chmod(0o755)
+
+    def tearDown(self):
+        self.bed.close()
+
+    def test_standalone(self):
+        base = {"RUN_ARG": "install", "RKE2_VERSION": V36, "RKE2_STUB_VERSION": V35}
+        self.assertEqual(1, self.bed.run(SHELLS[0], "tech-ops/scripts/rke2_app.sh", base, workflow="update"))
+        self.assertEqual([], self.bed.args())
+        self.assertIn("a reinstall or Heal keeps RKE2's version", self.bed.read("log"))
+        self.assertEqual(0, self.bed.run(SHELLS[0], "tech-ops/scripts/rke2_app.sh", dict(base, RKE2_STUB_VERSION=V36), workflow="heal"))
+        self.assertEqual(["install"], self.bed.args())
+        # A reinstall or Heal sees one node: it leaves the cluster's recorded facts alone.
+        self.assertNotIn("rke2_facts", self.bed.read("props"))
+        # The install workflow isn't guarded: the installer decides there, and the facts are recorded.
+        self.assertEqual(0, self.bed.run(SHELLS[0], "tech-ops/scripts/rke2_app.sh", base, workflow="install"))
+        self.assertIn('"version": "v1.35.12+rke2r1"', self.bed.read("props"))
+        # A join deployment records its node in a reinstall or Heal too.
+        join = dict(base, RUN_ARG="join", RKE2_STUB_VERSION=V36, JOIN_MODE="agent", JOIN_SERVER="10.0.0.1",
+                    JOIN_TOKEN="K10abc::server:def")
+        self.assertEqual(0, self.bed.run(SHELLS[0], "tech-ops/scripts/rke2_app.sh", join, workflow="update"))
+        self.assertIn('"role": "join"', self.bed.read("props"))
+
+    def test_update_reinstall_runs_the_upgrade_when_unfinished(self):
+        # After a failed upgrade with "Run automatic reinstall", DAP reinstalls install_app in this
+        # and every later update instead of updating it: the reinstall runs the upgrade step.
+        data = self.bed.dir / "rke2data"
+        (data / "bin").mkdir(parents=True)
+        (data / "bin/kubectl").write_text(KUBECTL_STUB)
+        (data / "bin/kubectl").chmod(0o755)
+        (self.bed.bin / "sleep").write_text("#!/bin/sh\nexit 0\n")
+        (self.bed.bin / "sleep").chmod(0o755)
+        self.bed.installer("2.1.0")
+        base = {"RUN_ARG": "install", "RKE2_VERSION": V36, "RKE2_STUB_VERSION": V36, "RKE2_DATA": str(data),
+                "OFFLINE_MODE": "false"}
+        handed = "This reinstall runs the update's upgrade step instead"
+        # A node down and behind: the upgrade step refuses at once, and the update fails.
+        (self.bed.dir / "nodes.before").write_text(node_lines("s1=" + V36, "s2=" + V35 + "=Unknown=true"))
+        self.assertEqual(1, self.bed.run(SHELLS[0], "tech-ops/scripts/rke2_app.sh", base, workflow="update"))
+        self.assertEqual([], self.bed.args())
+        log = self.bed.read("log")
+        self.assertIn(handed, log)
+        self.assertIn("Ready=Unknown, cordoned", log)
+        self.assertIn("aren't Ready: s2", log)
+        # The node back but behind: the upgrade runs, and the update succeeds once every node is on it.
+        (self.bed.dir / "nodes.before").write_text(node_lines("s1=" + V36, "s2=" + V35))
+        (self.bed.dir / "nodes.after").write_text(node_lines("s1=" + V36, "s2=" + V36))
+        self.assertEqual(0, self.bed.run(SHELLS[0], "tech-ops/scripts/rke2_app.sh", base, workflow="update"))
+        self.assertEqual(["upgrade", "both", V36], self.bed.args())
+        self.assertIn(handed, self.bed.read("log"))
+        self.assertIn("Every node runs RKE2 " + V36 + ", is Ready and schedulable", self.bed.read("log"))
+        # A finished cluster: a plain reinstall.
+        (self.bed.dir / "nodes.after").unlink()
+        (self.bed.dir / "nodes.before").write_text(node_lines("s1=" + V36, "s2=" + V36))
+        self.assertEqual(0, self.bed.run(SHELLS[0], "tech-ops/scripts/rke2_app.sh", base, workflow="update"))
+        self.assertEqual(["install"], self.bed.args())
+        self.assertNotIn(handed, self.bed.read("log"))
+        # Heal is the user's own repair: not held back by another node, and it doesn't upgrade.
+        (self.bed.dir / "nodes.before").write_text(node_lines("s1=" + V36, "s2=" + V35))
+        self.assertEqual(0, self.bed.run(SHELLS[0], "tech-ops/scripts/rke2_app.sh", base, workflow="heal"))
+        self.assertEqual(["install"], self.bed.args())
+
+    def test_multi_node(self):
+        base = {"ROLE": "agent", "RKE2_VERSION": V36, "RKE2_STUB_VERSION": V35, "JOIN_SERVER": "10.0.0.1",
+                "JOIN_TOKEN": "K10abc::server:def"}
+        self.assertEqual(1, self.bed.run(SHELLS[0], "multi-node/scripts/rke2_app.sh", base, workflow="update"))
+        self.assertEqual([], self.bed.args())
+        self.assertEqual(0, self.bed.run(SHELLS[0], "multi-node/scripts/rke2_app.sh", dict(base, RKE2_STUB_VERSION=V36), workflow="update"))
+
+
+class RefusedUpdateTests(unittest.TestCase):
+    """DAP runs every node's update step even when update_checks refuses the update: each script that changes
+    the VMs reads update_refused, which its node's check_drift recorded, and changes nothing."""
+
+    SCRIPTS = ("tech-ops/scripts/rke2_upgrade.sh", "multi-node/scripts/rke2_upgrade.sh",
+               "multi-node/scripts/ingress_off_prep.sh", "tech-ops/scripts/env_precheck.sh",
+               "multi-node/scripts/env_precheck.sh")
+
+    def setUp(self):
+        self.bed = Bed()
+        self.cfg = self.bed.dir / "config.yaml"
+        self.cfg.write_text("disable:\n  - rke2-ingress-nginx\n")
+
+    def tearDown(self):
+        self.bed.close()
+
+    def test_a_refused_update_changes_nothing(self):
+        settings = {"RUN_ARG": "install", "RKE2_VERSION": "v1.36.8+rke2r1", "RKE2_CONFIG_FILE": str(self.cfg),
+                    "CTX_READ_update_refused": "This update changes the RKE2 version and also ag1 (vCPUs)."}
+        for script in self.SCRIPTS:
+            with self.subTest(script=script):
+                self.assertEqual(1, self.bed.run(SHELLS[0], script, settings, workflow="update"))
+                self.assertEqual([], self.bed.args())
+                self.assertIn("This update is refused, so this step changes nothing", self.bed.read("log"))
+                self.assertIn("ag1 (vCPUs)", self.bed.read("log"))
+        self.assertEqual("disable:\n  - rke2-ingress-nginx\n", self.cfg.read_text())
+
+    def test_only_an_update_is_held(self):
+        # The recorded refusal is from the last update; outside one (Execute operation, install) it isn't read.
+        settings = {"RKE2_CONFIG_FILE": str(self.cfg), "CTX_READ_update_refused": "Refused before."}
+        self.assertEqual(0, self.bed.run(SHELLS[0], "multi-node/scripts/ingress_off_prep.sh", settings,
+                                         workflow="execute_operation"))
+        self.assertIn("rke2-traefik", self.cfg.read_text())
+
+    def test_none_is_not_a_refusal(self):
+        settings = {"RKE2_CONFIG_FILE": str(self.cfg), "CTX_READ_update_refused": "None"}
+        self.assertEqual(0, self.bed.run(SHELLS[0], "multi-node/scripts/ingress_off_prep.sh", settings, workflow="update"))

@@ -12,6 +12,7 @@ Both blueprints leverage the [Fabric plugin](https://docs.getcloudify.org/latest
 
 | Release | DAP | DDPC | Version | Tested |
 |---|---|---|---|---|
+| [`1.4.0.0`](https://github.com/tme-tech-ops/rke2-tech-ops/releases/tag/1.4.0.0) | 2.1.1.3 | 4.4.0.0 | 1.4.0.0 | yes |
 | [`1.3.0.0`](https://github.com/tme-tech-ops/rke2-tech-ops/releases/tag/1.3.0.0) | 2.1.1.3 | 4.4.0.0 | 1.3.0.0 | yes |
 | [`1.2.1.0`](https://github.com/tme-tech-ops/rke2-tech-ops/releases/tag/1.2.1.0) | 2.1.1.0 | 4.3.0.0 | 1.2.1.0 | yes |
 | [`1.2.0.0`](https://github.com/tme-tech-ops/rke2-tech-ops/releases/tag/1.2.0.0) | 2.1.1.0 | 4.3.0.0 | 1.2.0.0 | yes |
@@ -43,15 +44,15 @@ Each version runs a fixed release of
 
 | Blueprint | Installer |
 |---|---|
-| 1.3.0.0 | [`v2.1.0`](https://github.com/Chubtoad5/rke2-installer/releases/tag/v2.1.0), checked against the release's `SHA256SUMS` |
+| 1.4.0.0, 1.3.0.0 | [`v2.1.0`](https://github.com/Chubtoad5/rke2-installer/releases/tag/v2.1.0), checked against the release's `SHA256SUMS` |
 | 1.2.1.0 | [`v1.3.1`](https://github.com/Chubtoad5/rke2-installer/releases/tag/v1.3.1), checked against the release's `SHA256SUMS` |
 | 1.2.0.0 | commit `0e066ba`, since tagged [`v1.0.0`](https://github.com/Chubtoad5/rke2-installer/releases/tag/v1.0.0) |
 
 What to know about installer `v2.1.0`:
 
-- **RKE2 versions:** up to 1.36. New clusters get `v1.36.6+rke2r1`, which the installer and
-  this blueprint are tested with. The add-on versions (Velero, monitoring) are tested on
-  1.36.6 too.
+- **RKE2 versions:** up to 1.36. New clusters get `v1.36.8+rke2r1`, which this blueprint is
+  tested with. The add-on versions (Velero, monitoring) are tested on 1.36 too. A running
+  cluster can be upgraded by an update: see [Upgrading RKE2](#upgrading-rke2).
 - **Ingress:** RKE2 1.36 installs Traefik instead of NGINX. See
   [Ingress controller](#ingress-controller). A server with an ingress controller needs
   `iptables` on the VM, or the installer stops before it installs anything. Ubuntu cloud
@@ -111,7 +112,8 @@ standalone Install Task `save`. It is downloaded and extracted again on every in
   differs, the install stops before it changes anything and names both. Save a new package, or
   enter the package's versions in the form. A package saved with 1.2.1.0 holds RKE2
   `v1.34.5+rke2r1`, Velero `v1.17.1` (plugin `v1.13.0`), kube-prometheus-stack `69.8.0` and
-  Fluent Bit `4.2.2` (chart `0.55.0`), unless you changed them.
+  Fluent Bit `4.2.2` (chart `0.55.0`), unless you changed them. A package saved with 1.3.0.0 holds RKE2
+  `v1.36.6+rke2r1` unless you changed it: enter that version, or save a new package.
 - **Pushing from the package** (Push Images to Registry) needs Docker. If the VM has none, it is
   installed from the package first.
 - **The registry password rules are those of the package's installer.** With one older than
@@ -148,6 +150,120 @@ update or uninstall finds every VM on its new node.
   `/Shared_DataStore`. A VM with a disk on a node's own datastore, such as `/DataStore1`, stays on
   that node.
 
+### Upgrading RKE2
+
+Update the deployment with a newer **RKE2 Version**, such as `v1.36.8+rke2r1`. Use
+**Preview** first: it lists the change (`v1.35.12+rke2r1 -> v1.36.8+rke2r1`), or the reason the
+update would be refused. Multi-node: update the rke2 deployment. Standalone: update the
+deployment with Install Task `install` or `install push`.
+
+- **What happens.** On the first server (multi-node: CP1) the update:
+  1. checks that every node is `Ready` and the installer is `v2.1.0` or later;
+  2. saves an etcd snapshot named `pre-upgrade-<version>` (`+` written as `-`) in
+     `<data dir>/server/db/snapshots` and names it in the log. An update that finishes an
+     upgrade an earlier one started (some nodes already run the new version) saves none and
+     names that earlier snapshot again: a new one would hold the half-upgraded cluster;
+  3. runs the installer's `upgrade both <version>`. RKE2's system-upgrade-controller upgrades
+     the servers, then the agents, one node at a time: it cordons the node (without draining
+     it), replaces RKE2, restarts it and uncordons it. The pods on a node restart with it; on a
+     single server the Kubernetes API is away for a minute or two;
+  4. waits until every node runs the new version, is `Ready` and schedulable (at most
+     `upgrade_wait_timeout`, a hidden input, 3600 seconds by default), and records it.
+- **One Kubernetes minor at a time, forward only.** 1.35 goes to 1.36 in one update. From 1.34,
+  update to `v1.35.12+rke2r1` first: the refusal names it. A lower version, a lower patch
+  included, is refused. The form doesn't offer 1.37 yet.
+- **Ingress controller off, 1.35 to 1.36.** RKE2 1.36 brings Traefik, which would start on ports
+  80 and 443 unless `rke2-traefik` is listed under `disable:` in each server's
+  `/etc/rancher/rke2/config.yaml`.
+  - Multi-node: the update adds it on every server before the upgrade, and keeps the old file
+    as `config.yaml.pre-traefik`.
+  - Standalone with one server: the installer adds it.
+  - Standalone with more servers: the installer stops before the upgrade ("Upgraded as they
+    are, its 3 servers would start Traefik on ports 80 and 443"). On every server, add
+    `- rke2-traefik` under `disable:`, on its own line after `- rke2-ingress-nginx` and indented
+    the same, then run the same update again. Don't restart RKE2 for it: the upgrade restarts
+    each server.
+- **NGINX on 1.36** keeps running (deprecated). RKE2 1.37 removes it: move the apps to another
+  controller before then.
+- **Standalone `join` deployments.** The upgrade covers every node of the cluster, the joined ones
+  too. Afterwards, update each `join` deployment to the same RKE2 Version: it checks that its node
+  runs it and records it. Before the cluster is upgraded, that update is refused.
+- **Other standalone tasks** (`install velero`, `install monitoring`, `save`, `push`) refuse a
+  new version. Velero and monitoring stay as they were installed: an update doesn't upgrade them.
+- **Installer.** The upgrade needs installer `v2.1.0`, which 1.3.0.0 and this version install. A
+  deployment from 1.2.x runs an older one: set **Script URL** to `v2.1.0` in the same update.
+- **Air-gapped.** The cluster needs a private registry, set at install (**Registry URL**): each
+  node pulls the new RKE2 from it. Without one, the update is refused.
+  1. Save a package for the new version: a standalone `save` deployment of this version, on a VM
+     with internet access, with the new RKE2 Version and the cluster's CNI, Velero and monitoring
+     versions.
+  2. Put it on the file server and create a `binary_configuration` secret for it.
+  3. Standalone, and multi-node with Push Images off: push the new version's images to the
+     registry with a standalone `push` deployment, on a VM that reaches both the internet and the
+     registry. A standalone deployment never pushes at install (Airgapped Mode hides Install
+     Task). Multi-node with Push Images on: the update pushes them from the package.
+  4. Update with the new RKE2 Version and the new secret in **Offline Binary Configuration
+     Secret** together.
+
+  The update downloads the package on the first server and stops before the upgrade when it
+  holds another version, or when the registry lacks `rancher/rke2-upgrade` or
+  `rancher/rke2-runtime` for it. Only the first server gets the new package: a later reinstall
+  or Heal of another node stops before it changes anything, because its package holds the old
+  version.
+- **If it fails**, the update names the nodes that aren't upgraded, aren't Ready or are still
+  cordoned, and the snapshot. The cluster keeps running, partly upgraded. Fix the cause and run the
+  same update again: the nodes already upgraded are skipped. A node whose upgrade job ran out of
+  time is left cordoned, on the new version or still on the old one, and system-upgrade-controller
+  doesn't try it again by itself. That happens when the node was down for a while, or when pulling
+  the upgrade image took longer than the job's 15 minutes. The same update deletes any failed
+  upgrade job still there and touches the plans whose last job failed, so system-upgrade-controller
+  redoes those nodes, which uncordons them. A failed update keeps the new input values.
+- **Automatic reinstall** can't hide a failed upgrade. Once an upgrade has failed with "Run
+  automatic reinstall", DAP reinstalls the standalone `install` deployment's node in that update
+  and in every later one, instead of running its update step. So in an update, while a node is
+  behind, not Ready or cordoned, that reinstall runs the upgrade step itself: it finishes the
+  upgrade, or fails and says why, as the update step would. In multi-node the reinstall of the
+  upgrade step is the upgrade step. Still keep "Run automatic reinstall" unchecked in multi-node
+  (see [Updating a Multi-Node Deployment](#updating-a-multi-node-deployment)).
+- **Moving from 1.3.0.0.** An update to this version with the same RKE2 Version reads each node's
+  version, records it and changes nothing. The upgrade can come in the same update.
+- **Separate updates (multi-node).** An update that changes the RKE2 version and a VM's size or
+  disks is refused: a VM that restarts for a resize while the upgrade restarts RKE2 node by node
+  can stall either one.
+- **A refused update runs no RKE2 step.** When the update checks refuse an update (they say why on
+  `update_checks`), no node of the deployment runs its update step: neither the upgrade, nor the
+  installer download, nor the Traefik line in `config.yaml`.
+- **A refused multi-node update can still resize a VM.** The agents' sizes and disks, and CP1's
+  disks, go to the VM deployments straight from the inputs, and DAP updates those whatever the
+  update checks say. In a refused update that also changes them, those VMs are still resized or
+  get their disks changed, and restart; the refusal names them. With an app deployed on such a VM,
+  DAP refuses that instead and the update fails after about 20 minutes. To keep a VM as it is, set
+  its sizes and disks back before you run the update again. The control planes' sizes are kept.
+
+### Going back
+
+An update never takes RKE2 back a version. If an upgrade went wrong, restore the snapshot it saved,
+on the version it was saved on. The cluster goes back to its state when the snapshot was taken:
+what changed in Kubernetes since then is lost; volumes on the nodes keep their data. Follow RKE2's
+[Rollback](https://docs.rke2.io/upgrades/roll_back) steps; in short:
+
+1. Stop RKE2 on every node: `sudo systemctl stop rke2-server` on the servers,
+   `sudo systemctl stop rke2-agent` on the agents, then `sudo rke2-killall.sh` on each.
+2. Install the old version on every node: online,
+   `curl -sfL https://get.rke2.io | sudo INSTALL_RKE2_VERSION=<old version> sh -`
+   (agents add `INSTALL_RKE2_TYPE=agent`). Air-gapped, add
+   `INSTALL_RKE2_ARTIFACT_PATH=<folder>` with the RKE2 files of the old offline package.
+3. On the first server, restore:
+   `sudo rke2 server --cluster-reset --cluster-reset-restore-path=<snapshot>` (the log of the
+   update names it; use a `pre-upgrade-` one, not a `resume-upgrade-` one, which an update saves
+   only when it resumes an upgrade with no snapshot on record), then `sudo systemctl start rke2-server`.
+4. On the other servers, `sudo rm -rf <data dir>/server/db`, then start `rke2-server`. Then start
+   `rke2-agent` on the agents.
+5. Update the deployment with the old RKE2 Version (air-gapped: and the old package's secret).
+   The update checks that every node runs it, records it, and changes nothing. Only the version
+   the cluster ran before its last upgrade is accepted, and only once every node runs it again.
+   Standalone: update the `join` deployments to it too.
+
 ## Table of Contents
 
 - [Releases](#releases)
@@ -155,6 +271,8 @@ update or uninstall finds every VM on its new node.
   - [Ingress controller](#ingress-controller)
   - [Airgapped installs](#airgapped-installs)
   - [On a cluster](#on-a-cluster)
+  - [Upgrading RKE2](#upgrading-rke2)
+  - [Going back](#going-back)
 - [Multi-Node Deployment](#multi-node-deployment)
   - [Overview](#multi-node-overview)
   - [Prerequisites](#multi-node-prerequisites)
@@ -223,7 +341,7 @@ These inputs appear in the **Basic Deployment Configuration** group.
 
 | Display Label | Input | Type | Default | Description |
 |---|---|---|---|---|
-| RKE2 Version | `rke2_version` | string | `v1.36.6+rke2r1` | RKE2 Kubernetes version to install, up to 1.36 |
+| RKE2 Version | `rke2_version` | string | `v1.36.8+rke2r1` | RKE2 Kubernetes version to install, up to 1.36. A newer version in an update upgrades the cluster: see [Upgrading RKE2](#upgrading-rke2) |
 | Number of Control Plane Nodes | `number_of_control_plane` | integer | `1` | Number of control-plane nodes (1 or 3) |
 | Number of Agent (Worker) Nodes | `number_of_agent_nodes` | integer | `0` | Number of agent/worker nodes (0--6) |
 | OS Image Secret | `edge_os_image_secret` | secret_key | -- | Secret containing OS image URL, credentials, and version |
@@ -259,11 +377,11 @@ These inputs appear in the **Advanced Deployment Configuration** group.
 | Kubelet Data Path | `kubelet_data` | string | `default` | Kubelet data path (`default` = `/var/lib/kubelet`) |
 | PVC Data Path | `pvc_data` | string | `default` | PVC storage path (`default` = `/opt/local-path-provisioner`) |
 | Airgapped Mode | `offline_mode` | boolean | `false` | Enable air-gapped installation from an offline archive |
-| Offline Binary Configuration Secret | `offline_binary_secret` | secret_key | -- | Offline archive binary secret (shown when offline mode is enabled) |
+| Offline Binary Configuration Secret | `offline_binary_secret` | secret_key | -- | Offline archive binary secret (shown when offline mode is enabled). Another secret in an update brings a new version's package |
 | Enable CIS Hardening | `enable_cis` | boolean | `false` | Enable CIS Kubernetes hardening profile |
 | Utility VM Blueprint Name | `utility_blueprint_id` | string | `edge-cloudinit-utility-vm` | Name of the uploaded edge-cloudinit utility VM blueprint |
 | Utility VM Blueprint Revision | `utility_blueprint_revision` | string | `1.3.0.0` | Revision of the utility blueprint the VMs are created from; upload the utility with exactly this revision |
-| Script URL | `script_url` | string | *(installer `v2.1.0`)* | URL of the `rke2_installer.sh` script; the default is the installer release this version was tested with, checked against its `SHA256SUMS` |
+| Script URL | `script_url` | string | *(installer `v2.1.0`)* | URL of the `rke2_installer.sh` script; the default is the installer release this version was tested with, checked against its `SHA256SUMS`. Can change in an update (`v2.1.0` or later) |
 | Log Output to hide | `hide_log_output` | list | `["stdout"]` | Log output to suppress: `stdout`, `stderr`, or `both` |
 | Debug Logging | `debug` | integer | `1` | 1 shows the installer's full output; 0 shows only the output of a failed step |
 | Service Account Namespace | `sa_namespace` | string | `kube-system` | Namespace for the DAP service account and bearer token |
@@ -380,11 +498,12 @@ After a successful deployment, the following capabilities are exposed:
 
 ### Updating a Multi-Node Deployment
 
-An update changes the cluster's VMs, nothing else. RKE2 and its settings are
-fixed at install: an update never re-runs the installer, so an update with no
-change, or a move to a new revision of this blueprint, leaves the cluster as it
-is. Update the **rke2 deployment**, not the `utility-vm-...` deployments it
-creates (they refuse direct updates).
+An update changes the cluster's VMs, or upgrades RKE2: see
+[Upgrading RKE2](#upgrading-rke2). The other RKE2 settings are fixed at install,
+and an update never re-runs the installer, so an update with no change, or a move
+to a new revision of this blueprint, leaves the cluster as it is. Update the
+**rke2 deployment**, not the `utility-vm-...` deployments it creates (they refuse
+direct updates).
 
 What an update can change:
 
@@ -393,18 +512,21 @@ What an update can change:
 | Control Plane vCPUs, Memory Size | up or down, **one control plane only** | The VM restarts; the Kubernetes API is down until it is back. With three control planes the update is refused ("This cluster has 3 control planes ...") and the VMs stay as they are: they would restart together and etcd would lose its quorum. |
 | Control Plane OS Disk Size | grow only, one control plane only | As above. A smaller size is refused ("Disks can only grow"). |
 | Agent Node vCPUs, Memory Size | up or down | Applies to every agent. The agents restart, possibly at the same time, so their workloads restart. |
-| Agent Node OS Disk Size | grow only | A smaller size is refused ("Disks can only grow") and the VMs stay as they are. |
+| Agent Node OS Disk Size | grow only | A smaller size is refused ("Disks can only grow"); the Endpoint refuses it too. |
 | Add Disks, Additional Virtual Disks (CP1 and agents) | add, grow, remove | Removing a disk (or unticking Add Disks) deletes it and its data. The guest doesn't partition or mount the disks. The Endpoint may restart the VM for a disk change. CP2-3's disks are fixed, so with three control planes at most one (CP1) restarts for a disk change. |
 | Utility VM Blueprint Revision | a newer revision of the same major version | Upload that revision first. |
+| RKE2 Version | up, one Kubernetes minor at a time | Upgrades every node: see [Upgrading RKE2](#upgrading-rke2). Not together with a VM change. |
+| Script URL | another installer release, `v2.1.0` or later | Downloaded to CP1 for the next upgrade. |
+| Offline Binary Configuration Secret | another secret | Air-gapped: the new version's package, in the same update as RKE2 Version. |
 
-Everything else is locked: the RKE2 version and cluster settings, the number of
-control planes and agents, VM names and hostnames, OS image and type, network
-settings, registry and offline settings, the installer URL, the disk controller
-and device passthrough. Changing those needs a new deployment (RKE2 upgrades
-and scaling are planned).
+Everything else is locked: the cluster settings, the number of control planes
+and agents, VM names and hostnames, OS image and type, network settings, the
+registry, offline mode, the add-on versions, the disk controller and device
+passthrough. Changing those needs a new deployment (scaling is planned).
 
-- **Keep "Run automatic reinstall" unchecked.** The refusals above leave the VMs
-  as they are, but with automatic reinstall any failed step of the update, even
+- **Keep "Run automatic reinstall" unchecked.** The refusals above leave the control
+  planes as they are (see [A refused multi-node update can still resize a VM](#upgrading-rke2)
+  for the agents), but with automatic reinstall any failed step of the update, even
   a passing error on the orchestrator, makes it delete and recreate that VM
   instead of failing the update. A recreated VM is a new, empty cluster node.
 - **Reinstalling an install node keeps the cluster.** A reinstall list, Heal or
@@ -474,7 +596,7 @@ These inputs appear in the **RKE2 Cluster Configuration** group.
 
 | Display Label | Input | Type | Default | Description |
 |---|---|---|---|---|
-| RKE2 Version | `rke2_version` | string | `v1.36.6+rke2r1` | RKE2 Kubernetes version to install, up to 1.36 |
+| RKE2 Version | `rke2_version` | string | `v1.36.8+rke2r1` | RKE2 Kubernetes version to install, up to 1.36. A newer version in an update upgrades the cluster: see [Upgrading RKE2](#upgrading-rke2) |
 | CNI Plugin | `cni_type` | string | `canal` | CNI plugin: `calico`, `canal`, `cilium`, or `none` |
 | Enable CIS Hardening | `enable_cis` | boolean | `false` | Enable CIS Kubernetes hardening profile |
 | Cluster CIDR | `cluster_cidr` | string | `10.42.0.0/16` | Pod network CIDR range |
@@ -547,9 +669,9 @@ These inputs appear in the **Environment Configuration** group.
 | Join Mode | `join_mode` | string | `""` | Join type: `server` or `agent` (required for `join` task) |
 | Join Server FQDN/IP | `join_server` | string | `""` | FQDN or IP of the RKE2 server to join |
 | Join Token | `join_token` | string | `""` | Cluster join token from the RKE2 server |
-| Script URL | `script_url` | string | *(installer `v2.1.0`)* | URL of the `rke2_installer.sh` script; the default is the installer release this version was tested with, checked against its `SHA256SUMS` |
+| Script URL | `script_url` | string | *(installer `v2.1.0`)* | URL of the `rke2_installer.sh` script; the default is the installer release this version was tested with, checked against its `SHA256SUMS`. Can change in an update (`v2.1.0` or later) |
 | Airgapped Mode | `offline_mode` | boolean | `false` | Enable air-gapped installation |
-| Offline Binary Configuration Secret | `offline_binary_secret` | secret_key | -- | Offline archive secret (shown when offline mode is enabled) |
+| Offline Binary Configuration Secret | `offline_binary_secret` | secret_key | -- | Offline archive secret (shown when offline mode is enabled). Another secret in an update brings a new version's package |
 | Registry Authentication Secret | `registry_secret` | secret_key | -- | Registry authentication secret |
 | Registry URL | `registry_url` | string | `""` | Private registry URL (e.g. `myregistry.lab:5000`) |
 | Upload save package | `upload_package` | boolean | `false` | Upload the offline archive after creation (for `save` task) |
@@ -609,11 +731,14 @@ After a successful deployment, the following capabilities are exposed:
 
 ### Updating a Standalone Deployment
 
-A standalone deployment runs its Install Task once, at install. Every input is
-locked and an update never re-runs the task, so an update with no change, or a
-move to a new revision of this blueprint, leaves the VM and the cluster as they
-are. To change a setting, run a new deployment with the task you need (for
-example `install velero` with new Velero settings).
+A standalone deployment runs its Install Task once, at install. An update can
+change three inputs: **RKE2 Version**, which upgrades the cluster (see
+[Upgrading RKE2](#upgrading-rke2)), **Script URL** and **Offline Binary
+Configuration Secret**, for that upgrade. Every other input is locked and an
+update never re-runs the task, so an update with no change, or a move to a new
+revision of this blueprint, leaves the VM and the cluster as they are. To change
+another setting, run a new deployment with the task you need (for example
+`install velero` with new Velero settings).
 
 - **Uninstalling** a deployment whose task installed RKE2 (`install`,
   `install push`, `join`) uninstalls RKE2 from the VM. Uninstalling any other
@@ -629,6 +754,8 @@ example `install velero` with new Velero settings).
 - **Updating a 1.2.0.0 or 1.2.1.0 deployment to 1.3.0.0** changes nothing on
   the VM, and the deployment keeps the Script URL it was installed with, so the
   VM keeps its installer.
+- **Updating a 1.3.0.0 deployment to 1.4.0.0** changes nothing on the VM either. A
+  deployment that installed or joined RKE2 records the version its node runs.
 - **Several deployments on one VM** (an `install` and then `install velero`, for
   example) share `~/rke2_installer.sh`. The newest deployment's installer
   replaces it, and the older deployment's uninstall or reinstall then runs that
@@ -664,7 +791,7 @@ The DAP Orchestrator supports providing inputs as a YAML or JSON file. Below are
 #### Single-Node Cluster (YAML)
 
 ```yaml
-rke2_version: "v1.36.6+rke2r1"
+rke2_version: "v1.36.8+rke2r1"
 number_of_control_plane: 1
 number_of_agent_nodes: 0
 edge_os_image_secret: my-os-image-secret
@@ -691,7 +818,7 @@ cp_1_use_dhcp: true
 
 ```json
 {
-  "rke2_version": "v1.36.6+rke2r1",
+  "rke2_version": "v1.36.8+rke2r1",
   "number_of_control_plane": 1,
   "number_of_agent_nodes": 0,
   "edge_os_image_secret": "my-os-image-secret",
@@ -718,7 +845,7 @@ cp_1_use_dhcp: true
 #### 3-Node HA Cluster with Agent Nodes (YAML)
 
 ```yaml
-rke2_version: "v1.36.6+rke2r1"
+rke2_version: "v1.36.8+rke2r1"
 number_of_control_plane: 3
 number_of_agent_nodes: 3
 edge_os_image_secret: my-os-image-secret
@@ -833,7 +960,7 @@ ag_3_dns:
 #### Multi-Node with Private Registry (YAML)
 
 ```yaml
-rke2_version: "v1.36.6+rke2r1"
+rke2_version: "v1.36.8+rke2r1"
 number_of_control_plane: 1
 number_of_agent_nodes: 0
 edge_os_image_secret: my-os-image-secret
@@ -866,7 +993,7 @@ cp_1_use_dhcp: true
 #### Multi-Node with DAP Infrastructure Registration (YAML)
 
 ```yaml
-rke2_version: "v1.36.6+rke2r1"
+rke2_version: "v1.36.8+rke2r1"
 number_of_control_plane: 1
 number_of_agent_nodes: 0
 edge_os_image_secret: my-os-image-secret
@@ -899,7 +1026,7 @@ cp_1_use_dhcp: true
 #### Basic Install (YAML)
 
 ```yaml
-rke2_version: "v1.36.6+rke2r1"
+rke2_version: "v1.36.8+rke2r1"
 cni_type: canal
 run_arg: install
 install_ingress: true
@@ -913,7 +1040,7 @@ debug: 1
 
 ```json
 {
-  "rke2_version": "v1.36.6+rke2r1",
+  "rke2_version": "v1.36.8+rke2r1",
   "cni_type": "canal",
   "run_arg": "install",
   "install_ingress": true,
@@ -927,7 +1054,7 @@ debug: 1
 #### Install with Velero Backup (YAML)
 
 ```yaml
-rke2_version: "v1.36.6+rke2r1"
+rke2_version: "v1.36.8+rke2r1"
 cni_type: canal
 run_arg: "install velero"
 install_ingress: true
@@ -950,7 +1077,7 @@ velero_backup_ttl: "720h"
 #### Install with Monitoring Stack (YAML)
 
 ```yaml
-rke2_version: "v1.36.6+rke2r1"
+rke2_version: "v1.36.8+rke2r1"
 cni_type: canal
 run_arg: "install monitoring"
 install_ingress: true
@@ -988,7 +1115,7 @@ control_plane_taint: true
 #### Air-Gapped Install (YAML)
 
 ```yaml
-rke2_version: "v1.36.6+rke2r1"
+rke2_version: "v1.36.8+rke2r1"
 cni_type: canal
 run_arg: install
 offline_mode: true
